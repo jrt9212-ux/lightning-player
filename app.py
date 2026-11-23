@@ -112,7 +112,7 @@ IS_MAXIMIZED = False
 CLOSING = False
 CLOSING_LOCK = threading.Lock()
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 
 UPDATE_STATE = {
     "current_version": APP_VERSION,
@@ -381,13 +381,10 @@ del "%~f0" >nul 2>&1
     os._exit(0)
 
 def auto_update_watchdog_thread():
-    time.sleep(4)
+    time.sleep(15)
     while not SHUTDOWN_REQUESTED:
         try:
             check_for_updates()
-            cfg = get_updater_config()
-            if cfg.get("auto_apply", False) and UPDATE_STATE.get("update_available"):
-                trigger_update_download()
         except Exception:
             pass
         time.sleep(900)  # check every 15 minutes

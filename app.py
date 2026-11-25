@@ -1742,6 +1742,35 @@ def search_spotify(query, max_results=15):
         log(f"Spotify catalog search error for '{query}': {e}")
         return []
 
+SEARCH_RESPONSE_CACHE = {}
+SEARCH_CACHE_LOCK = threading.Lock()
+SEARCH_CACHE_TTL = 600
+
+def cached_search_tracks(query, source="youtube", max_results=15):
+    """Cached search helper supporting instant live suggestions and full searches."""
+    q_norm = query.strip()
+    if not q_norm:
+        return []
+    src = "spotify" if str(source).lower() == "spotify" else "youtube"
+    q_key = q_norm.lower()
+    now = time.time()
+
+    with SEARCH_CACHE_LOCK:
+        # Check exact key or larger cached result set
+        for check_limit in (max_results, 15):
+            entry = SEARCH_RESPONSE_CACHE.get((src, q_key, check_limit))
+            if entry and (now - entry[0] < SEARCH_CACHE_TTL):
+                return entry[1][:max_results]
+
+    results = search_spotify(q_norm, max_results=max_results) if src == "spotify" else search_youtube(q_norm, max_results=max_results)
+    if results:
+        with SEARCH_CACHE_LOCK:
+            if len(SEARCH_RESPONSE_CACHE) >= 120:
+                oldest_key = min(SEARCH_RESPONSE_CACHE.items(), key=lambda kv: kv[1][0])[0]
+                SEARCH_RESPONSE_CACHE.pop(oldest_key, None)
+            SEARCH_RESPONSE_CACHE[(src, q_key, max_results)] = (now, results)
+    return results
+
 def resolve_spotify_to_yt(title, artist):
     """Find the matching official audio stream on YouTube for a Spotify track using thread-local yt-dlp."""
     cache_key = f"{title.lower()} - {artist.lower()}".strip()
@@ -2057,17 +2086,19 @@ class DualStreamHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         # 3. Search endpoint (Real YouTube vs Real Spotify Mode)
-        if parsed.path == "/api/search":
+        if parsed.path in ("/api/search", "/api/search_suggest"):
             q = params.get("q", [""])[0].strip()
             source = params.get("source", ["youtube"])[0].lower()
+            default_limit = 7 if parsed.path == "/api/search_suggest" else 15
+            try:
+                limit = max(1, min(25, int(params.get("limit", [str(default_limit)])[0])))
+            except Exception:
+                limit = default_limit
 
             if not q:
-                results = FEATURED_TRACKS
+                results = FEATURED_TRACKS[:limit]
             else:
-                if source == "spotify":
-                    results = search_spotify(q)
-                else:
-                    results = search_youtube(q)
+                results = cached_search_tracks(q, source=source, max_results=limit)
 
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -2398,6 +2429,7 @@ if __name__ == "__main__":
             frameless=True,
             easy_drag=False,
             resizable=True,
+            text_select=True,
             background_color="#0b0e14"
         )
         used_pywebview = True

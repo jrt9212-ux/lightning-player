@@ -60,15 +60,18 @@
           </button>
         </div>
 
-        <!-- Input Field & Search Action -->
-        <div class="search-box">
-          <svg class="search-lens" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="11" cy="11" r="8"></circle>
-            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
-          </svg>
-          <input type="text" id="searchInput" placeholder="Search track, artist, album, or paste URL..." autocomplete="off">
-          <button id="searchClearBtn" class="clear-btn" aria-label="Clear search" style="display: none;">&times;</button>
-          <button id="searchSubmitBtn" class="search-action-btn">Search</button>
+        <!-- Input Field & Live Search Suggestions -->
+        <div class="search-box-wrap" id="searchBoxWrap">
+          <div class="search-box" id="searchBox">
+            <svg class="search-lens" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <input type="text" id="searchInput" placeholder="Search track, artist, album, or paste URL..." autocomplete="off">
+            <button id="searchClearBtn" class="clear-btn" aria-label="Clear search" style="display: none;">&times;</button>
+            <button id="searchSubmitBtn" class="search-action-btn">Search</button>
+          </div>
+          <div class="search-dropdown" id="searchDropdown" style="display: none;"></div>
         </div>
       </div>
 

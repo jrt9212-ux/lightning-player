@@ -53,9 +53,12 @@
     get audioEngine() { return currentDeck; },
     sourceBtnYouTube: document.getElementById('sourceBtnYouTube'),
     sourceBtnSpotify: document.getElementById('sourceBtnSpotify'),
+    searchBoxWrap: document.getElementById('searchBoxWrap'),
+    searchBox: document.getElementById('searchBox'),
     searchInput: document.getElementById('searchInput'),
     searchClearBtn: document.getElementById('searchClearBtn'),
     searchSubmitBtn: document.getElementById('searchSubmitBtn'),
+    searchDropdown: document.getElementById('searchDropdown'),
     trackListContainer: document.getElementById('trackListContainer'),
     categoryPillBar: document.getElementById('categoryPillBar'),
     loader: document.getElementById('loader'),
@@ -957,8 +960,236 @@
     }
   }
 
+  function escapeHtml(str) {
+    return String(str || '').replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;'
+    }[ch]));
+  }
+
+  // Live Instant Search Suggestions State & Engine
+  let searchSuggestTimer = null;
+  let searchSuggestAbortController = null;
+  let searchSuggestResults = [];
+  let searchSuggestActiveIndex = -1;
+  const searchSuggestCache = new Map();
+
+  function hideSearchDropdown() {
+    if (elements.searchDropdown) {
+      elements.searchDropdown.style.display = 'none';
+    }
+    searchSuggestActiveIndex = -1;
+  }
+
+  function updateSearchDropdownHighlight() {
+    if (!elements.searchDropdown) return;
+    const items = elements.searchDropdown.querySelectorAll('.search-suggest-item');
+    items.forEach((el, idx) => {
+      if (idx === searchSuggestActiveIndex) {
+        el.classList.add('active');
+        el.scrollIntoView({ block: 'nearest' });
+      } else {
+        el.classList.remove('active');
+      }
+    });
+  }
+
+  function getInstantLocalMatches(query, source) {
+    const qLower = query.toLowerCase().trim();
+    if (!qLower) return [];
+    const seenIds = new Set();
+    const matches = [];
+
+    const collectFrom = (list) => {
+      if (!Array.isArray(list)) return;
+      for (const t of list) {
+        if (!t || !t.id || seenIds.has(t.id)) continue;
+        if (t.source && t.source !== source) continue;
+        const hay = `${t.title || ''} ${t.artist || ''}`.toLowerCase();
+        if (hay.includes(qLower)) {
+          seenIds.add(t.id);
+          matches.push(t);
+          if (matches.length >= 4) return true;
+        }
+      }
+      return false;
+    };
+
+    collectFrom(state.history);
+    if (matches.length < 4) collectFrom(state.likedSongs);
+    if (matches.length < 4) collectFrom(state.currentList);
+    if (matches.length < 4 && state.discoverData) {
+      collectFrom(state.discoverData.for_you);
+      if (matches.length < 4 && state.discoverData.categories) {
+        for (const cat of Object.values(state.discoverData.categories)) {
+          if (collectFrom(cat?.tracks)) break;
+        }
+      }
+    }
+    return matches;
+  }
+
+  function renderSearchDropdown(tracks, query, isLoading = false) {
+    const dropdown = elements.searchDropdown;
+    if (!dropdown) return;
+    const trimmed = (query || '').trim();
+    if (!trimmed) {
+      hideSearchDropdown();
+      return;
+    }
+
+    searchSuggestResults = Array.isArray(tracks) ? tracks : [];
+    searchSuggestActiveIndex = -1;
+    dropdown.innerHTML = '';
+
+    if (isLoading && searchSuggestResults.length === 0) {
+      dropdown.innerHTML = `
+        <div class="search-suggest-status">
+          <div class="search-suggest-spinner"></div>
+          <span>Searching ${state.activeSource.toUpperCase()} for "${escapeHtml(trimmed)}"...</span>
+        </div>
+      `;
+      dropdown.style.display = 'flex';
+      return;
+    }
+
+    if (searchSuggestResults.length === 0 && !isLoading) {
+      const empty = document.createElement('div');
+      empty.className = 'search-suggest-footer';
+      empty.innerHTML = `<span>No instant matches — press Enter to search all of ${state.activeSource.toUpperCase()}</span><span>↵</span>`;
+      empty.addEventListener('click', () => {
+        hideSearchDropdown();
+        executeSearch(trimmed);
+      });
+      dropdown.appendChild(empty);
+      dropdown.style.display = 'flex';
+      return;
+    }
+
+    searchSuggestResults.forEach((track) => {
+      const row = document.createElement('div');
+      row.className = 'search-suggest-item';
+      const srcClass = track.source === 'spotify' ? 'sp' : 'yt';
+      const srcLabel = track.source === 'spotify' ? 'SPOTIFY' : 'YT';
+      const thumb = track.thumbnail || 'https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?w=100&q=80';
+
+      row.innerHTML = `
+        <img class="search-suggest-thumb" src="${escapeHtml(thumb)}" alt="" loading="lazy">
+        <div class="search-suggest-meta">
+          <div class="search-suggest-title">${escapeHtml(track.title)}</div>
+          <div class="search-suggest-sub">${escapeHtml(track.artist || 'Unknown Artist')}</div>
+        </div>
+        <div class="search-suggest-right">
+          <span class="search-suggest-src ${srcClass}">${srcLabel}</span>
+          <span class="search-suggest-dur">${escapeHtml(track.duration || '--:--')}</span>
+          <button type="button" class="search-suggest-queue-btn" title="Add to Queue">+</button>
+        </div>
+      `;
+
+      row.addEventListener('click', (e) => {
+        if (e.target.closest('.search-suggest-queue-btn')) return;
+        hideSearchDropdown();
+        state.playbackContext = 'discover';
+        playTrackImmediately(track);
+      });
+
+      const qBtn = row.querySelector('.search-suggest-queue-btn');
+      if (qBtn) {
+        qBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          addToQueue(track);
+          qBtn.textContent = '✓';
+          setTimeout(() => { qBtn.textContent = '+'; }, 900);
+        });
+      }
+
+      dropdown.appendChild(row);
+    });
+
+    if (isLoading) {
+      const loadingHint = document.createElement('div');
+      loadingHint.className = 'search-suggest-status';
+      loadingHint.innerHTML = `<div class="search-suggest-spinner"></div><span>Finding more on ${state.activeSource.toUpperCase()}...</span>`;
+      dropdown.appendChild(loadingHint);
+    }
+
+    const footer = document.createElement('div');
+    footer.className = 'search-suggest-footer';
+    footer.innerHTML = `<span>See all results for "${escapeHtml(trimmed)}"</span><span>↵ Enter</span>`;
+    footer.addEventListener('click', () => {
+      hideSearchDropdown();
+      executeSearch(trimmed);
+    });
+    dropdown.appendChild(footer);
+
+    dropdown.style.display = 'flex';
+  }
+
+  async function fetchSearchSuggestions(query) {
+    const trimmed = (query || '').trim();
+    if (trimmed.length < 2) {
+      hideSearchDropdown();
+      return;
+    }
+
+    const src = state.activeSource;
+    const cacheKey = `${src}:${trimmed.toLowerCase()}`;
+    if (searchSuggestCache.has(cacheKey)) {
+      renderSearchDropdown(searchSuggestCache.get(cacheKey), trimmed, false);
+      return;
+    }
+
+    const localMatches = getInstantLocalMatches(trimmed, src);
+    renderSearchDropdown(localMatches, trimmed, true);
+
+    if (searchSuggestAbortController) {
+      try { searchSuggestAbortController.abort(); } catch (e) {}
+    }
+    searchSuggestAbortController = new AbortController();
+    const signal = searchSuggestAbortController.signal;
+
+    try {
+      const res = await fetch(
+        `/api/search_suggest?q=${encodeURIComponent(trimmed)}&source=${encodeURIComponent(src)}&limit=7`,
+        { signal }
+      );
+      if (signal.aborted) return;
+      const data = await res.json();
+      if (elements.searchInput.value.trim() !== trimmed || state.activeSource !== src) return;
+
+      const remoteTracks = Array.isArray(data.tracks) ? data.tracks : [];
+      if (remoteTracks.length > 0) {
+        if (searchSuggestCache.size >= 80) {
+          const oldestKey = searchSuggestCache.keys().next().value;
+          searchSuggestCache.delete(oldestKey);
+        }
+        searchSuggestCache.set(cacheKey, remoteTracks);
+      }
+      renderSearchDropdown(remoteTracks.length > 0 ? remoteTracks : localMatches, trimmed, false);
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (localMatches.length > 0) {
+        renderSearchDropdown(localMatches, trimmed, false);
+      } else {
+        hideSearchDropdown();
+      }
+    }
+  }
+
   // Execute Search
   async function executeSearch(query) {
+    hideSearchDropdown();
+    if (searchSuggestTimer) {
+      clearTimeout(searchSuggestTimer);
+      searchSuggestTimer = null;
+    }
+    if (searchSuggestAbortController) {
+      try { searchSuggestAbortController.abort(); } catch (e) {}
+    }
+
     if (!query.trim()) {
       if (elements.categoryPillBar && state.activeTab === 'discover') {
         elements.categoryPillBar.style.display = 'flex';
@@ -1924,24 +2155,93 @@
     elements.sourceBtnYouTube.addEventListener('click', () => setSource('youtube'));
     elements.sourceBtnSpotify.addEventListener('click', () => setSource('spotify'));
 
-    // Search events
+    // Search events & Live Suggestions Popup
     elements.searchSubmitBtn.addEventListener('click', () => {
       executeSearch(elements.searchInput.value.trim());
     });
 
+    if (elements.searchBox) {
+      elements.searchBox.addEventListener('click', (e) => {
+        if (!e.target.closest('button') && document.activeElement !== elements.searchInput) {
+          elements.searchInput.focus();
+        }
+      });
+    }
+
     elements.searchInput.addEventListener('keydown', (e) => {
+      const dropdownVisible = elements.searchDropdown && elements.searchDropdown.style.display !== 'none';
+      if (e.key === 'ArrowDown' && dropdownVisible && searchSuggestResults.length > 0) {
+        e.preventDefault();
+        searchSuggestActiveIndex = (searchSuggestActiveIndex + 1) % searchSuggestResults.length;
+        updateSearchDropdownHighlight();
+        return;
+      }
+      if (e.key === 'ArrowUp' && dropdownVisible && searchSuggestResults.length > 0) {
+        e.preventDefault();
+        searchSuggestActiveIndex = searchSuggestActiveIndex <= 0 ? searchSuggestResults.length - 1 : searchSuggestActiveIndex - 1;
+        updateSearchDropdownHighlight();
+        return;
+      }
+      if (e.key === 'Escape') {
+        hideSearchDropdown();
+        return;
+      }
       if (e.key === 'Enter') {
+        if (dropdownVisible && searchSuggestActiveIndex >= 0 && searchSuggestResults[searchSuggestActiveIndex]) {
+          e.preventDefault();
+          const chosen = searchSuggestResults[searchSuggestActiveIndex];
+          hideSearchDropdown();
+          state.playbackContext = 'discover';
+          playTrackImmediately(chosen);
+          return;
+        }
         executeSearch(elements.searchInput.value.trim());
       }
     });
 
     elements.searchInput.addEventListener('input', () => {
-      elements.searchClearBtn.style.display = elements.searchInput.value ? 'block' : 'none';
+      const val = elements.searchInput.value;
+      elements.searchClearBtn.style.display = val ? 'block' : 'none';
+
+      if (searchSuggestTimer) {
+        clearTimeout(searchSuggestTimer);
+        searchSuggestTimer = null;
+      }
+
+      const trimmed = val.trim();
+      if (!trimmed || trimmed.length < 2 || trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+        if (searchSuggestAbortController) {
+          try { searchSuggestAbortController.abort(); } catch (err) {}
+        }
+        hideSearchDropdown();
+        return;
+      }
+
+      searchSuggestTimer = setTimeout(() => {
+        fetchSearchSuggestions(trimmed);
+      }, 220);
+    });
+
+    elements.searchInput.addEventListener('focus', () => {
+      const trimmed = elements.searchInput.value.trim();
+      if (trimmed.length >= 2 && !trimmed.startsWith('http')) {
+        fetchSearchSuggestions(trimmed);
+      }
+    });
+
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('#searchBoxWrap')) {
+        hideSearchDropdown();
+      }
     });
 
     elements.searchClearBtn.addEventListener('click', () => {
       elements.searchInput.value = '';
       elements.searchClearBtn.style.display = 'none';
+      hideSearchDropdown();
+      if (searchSuggestAbortController) {
+        try { searchSuggestAbortController.abort(); } catch (err) {}
+      }
       loadPopularTracks();
     });
 
@@ -2052,11 +2352,29 @@
       });
     }
 
-    // Top Header Dragging
+    // Top Header Dragging: allow dragging anywhere in header (brand, status pill, empty bar)
+    // EXCEPT inside the search box, dropdown, buttons, and window controls so users can highlight/delete text freely.
+    let isHeaderDragging = false;
     if (elements.topNav) {
       elements.topNav.addEventListener('mousedown', (e) => {
-        if (e.target.closest('button, input, .search-wrapper, .window-controls')) return;
-        fetch('/api/window/drag', { method: 'POST' }).catch(() => {});
+        if (
+          e.button !== 0 ||
+          e.target.closest('.search-box-wrap, .search-box, .search-dropdown, button, input, textarea, select, .window-controls')
+        ) {
+          e.stopPropagation();
+          return;
+        }
+        isHeaderDragging = true;
+        if (!window.pywebview) {
+          fetch('/api/window/drag', { method: 'POST' }).catch(() => {});
+        }
+      });
+
+      elements.topNav.addEventListener('dblclick', (e) => {
+        if (e.target.closest('.search-box-wrap, .search-box, .search-dropdown, button, input, textarea, select, .window-controls')) {
+          return;
+        }
+        fetch('/api/window/maximize', { method: 'POST' }).catch(() => {});
       });
     }
 
@@ -2111,9 +2429,21 @@
       state.isScrubbing = false;
     });
 
-    // Global release to guarantee scrubber state never locks up
-    window.addEventListener('mouseup', () => { state.isScrubbing = false; });
-    window.addEventListener('touchend', () => { state.isScrubbing = false; });
+    // Global release to guarantee scrubber & header drag state never lock up
+    window.addEventListener('mouseup', () => {
+      state.isScrubbing = false;
+      isHeaderDragging = false;
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (window.pywebview && isHeaderDragging && e.buttons === 0) {
+        isHeaderDragging = false;
+        window.dispatchEvent(new MouseEvent('mouseup'));
+      }
+    });
+    window.addEventListener('touchend', () => {
+      state.isScrubbing = false;
+      isHeaderDragging = false;
+    });
 
     // Category Pill Bar: Lock vertical scroll to 0 and redirect mouse wheel horizontally
     if (elements.categoryPillBar) {

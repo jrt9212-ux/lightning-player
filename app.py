@@ -560,45 +560,65 @@ def save_library_to_disk(data):
             log(f"Error saving library to disk: {e}")
             return False
 
+_VERSION_NOISE_RE = re.compile(
+    r'\b(?:official\s+(?:music\s+)?(?:video|audio|lyric\s+video|visualizer)|'
+    r'lyric\s+video|lyrics|visualizer|slowed\s*(?:&|\+|and)?\s*reverb|slowed|reverb|'
+    r'sped\s*up|nightcore|8d\s*audio|bass\s*boosted|remaster(?:ed)?|explicit|clean|'
+    r'radio\s*edit|acoustic|live\s+performance|audio\s*only|hd|4k|hq)\b',
+    flags=re.IGNORECASE
+)
+
 def parse_track_metadata(title, artist):
     clean_title = (title or "").strip()
-    extracted_artists = []
+    title_prefix_artists = []
+    feat_artists = []
 
     # Strip brackets like (Lyrics), (Official Music Video), [Audio], etc.
-    bracket_pat = r'\s*[\(\[](?:official|music|video|lyrics?|audio|visualizer|hd|4k|hq|remastered?|explicit|clean|prod|produced|slowed|reverb)[\w\s]*[\)\]]'
+    bracket_pat = r'\s*[\(\[](?:official|music|video|lyrics?|audio|visualizer|hd|4k|hq|remastered?|explicit|clean|prod|produced|slowed|reverb|sped\s*up|live|version|remix|edit)[^\)\]]*[\)\]]'
     clean_title = re.sub(bracket_pat, '', clean_title, flags=re.IGNORECASE).strip()
 
     # If title has 'Artist - Song'
     if ' - ' in clean_title:
         p1, p2 = clean_title.split(' - ', 1)
         if 0 < len(p1.strip()) < 45:
-            extracted_artists.append(p1.strip())
+            for sub in re.split(r'\s*(?:feat\.?|ft\.?|featuring|&|,)\s+', p1.strip(), flags=re.IGNORECASE):
+                if sub.strip():
+                    title_prefix_artists.append(sub.strip())
             clean_title = p2.strip()
 
-    # Extract features from title or artist: ft., feat., featuring, &
+    # Extract features from title: ft., feat., featuring
     feat_pat = r'(?:feat\.?|ft\.?|featuring)\s+([^,\(\)\[\]\-]+)'
     feats = re.findall(feat_pat, clean_title, flags=re.IGNORECASE)
     for f in feats:
         clean_title = re.sub(r'(?:feat\.?|ft\.?|featuring)\s+' + re.escape(f), '', clean_title, flags=re.IGNORECASE).strip()
         for sub in re.split(r'[,&/]', f):
             if sub.strip():
-                extracted_artists.append(sub.strip())
+                feat_artists.append(sub.strip())
 
-    # Clean leftover empty brackets
+    clean_title = _VERSION_NOISE_RE.sub('', clean_title).strip()
     clean_title = re.sub(r'\s*[\(\[\{\)\]\}]\s*', ' ', clean_title).strip()
+    clean_title = re.sub(r'\s{2,}', ' ', clean_title).strip(" -|•")
 
-    # Raw artist cleanup
+    # Raw artist cleanup & collaborative splitting (main artist BEFORE featured artists)
     raw = (artist or "").strip()
     raw = re.sub(r'\s*-\s*Topic$', '', raw, flags=re.IGNORECASE)
     raw = re.sub(r'VEVO$', '', raw, flags=re.IGNORECASE).strip()
-    generic_channels = {'fox music', 'lyrical lemonade', 'trap city', 'various artists', 'unknown artist', 'trap nation', 'chillhop music', 'lofi girl synthwave'}
+    generic_channels = {
+        'fox music', 'lyrical lemonade', 'trap city', 'various artists', 'unknown artist',
+        'trap nation', 'chillhop music', 'lofi girl synthwave', 'worldstarhiphop', 'raptv',
+        'colors', 'genius', 'proximity', 'ncs', 'nocopyrightsounds', 'monstercat',
+        'cloudkid', 'elevator', 'dank music channel'
+    }
+    raw_artists = []
     if raw and raw.lower() not in generic_channels:
-        extracted_artists.append(raw)
+        for sub in re.split(r'\s*(?:feat\.?|ft\.?|featuring|&|,)\s+', raw, flags=re.IGNORECASE):
+            if sub.strip():
+                raw_artists.append(sub.strip())
 
-    # Deduplicate while preserving order
+    # Deduplicate while preserving priority: title_prefix -> main artist -> featured artists
     seen = set()
     final_artists = []
-    for a in extracted_artists:
+    for a in title_prefix_artists + raw_artists + feat_artists:
         norm = a.lower()
         if norm not in seen and len(a) > 1:
             seen.add(norm)
@@ -610,7 +630,7 @@ def parse_track_metadata(title, artist):
     return clean_title, primary_artist, secondary_artists
 
 def get_song_title_keys(title, artist=''):
-    """Extract distinct canonical title fingerprints from title and artist for duplicate prevention."""
+    """Extract distinct canonical title fingerprints (stripping slowed/reverb/lyrics/remixes) for duplicate prevention."""
     t = (title or "").strip()
     a = (artist or "").strip()
 
@@ -618,6 +638,7 @@ def get_song_title_keys(title, artist=''):
     clean_t = re.sub(bracket_pat, '', t, flags=re.IGNORECASE).strip()
     feat_pat = r'\b(?:feat\.?|ft\.?|featuring)\b.*$'
     clean_t = re.sub(feat_pat, '', clean_t, flags=re.IGNORECASE).strip()
+    clean_t = _VERSION_NOISE_RE.sub('', clean_t).strip()
     clean_t = re.sub(r'\s*-\s*topic\b', '', clean_t, flags=re.IGNORECASE)
     clean_t = re.sub(r'\bvevo\b', '', clean_t, flags=re.IGNORECASE).strip()
 
@@ -716,25 +737,30 @@ def record_track_played(track_info):
     save_library_to_disk(lib)
     log(f"Recorded track play: '{title}' by '{artist}' -> Primary: '{primary_artist}', Features: {secondary_artists}")
 
-RECENT_RECOMMENDED_IDS = deque(maxlen=80)
+RECENT_RECOMMENDED_IDS = deque(maxlen=100)
+RECENT_RECOMMENDED_KEYS = deque(maxlen=150)
+
+SIMILAR_ARTISTS_CACHE = {}
+YT_MIX_CACHE = {}
+REC_CACHE_LOCK = threading.Lock()
 
 # Genre taxonomy and clustering for intelligent, genre-locked recommendations
 GENRE_FAMILIES = [
-    ("latin", ["urbano latino", "latin urban", "latin", "latino", "reggaeton", "música mexicana", "regional mexicano", "musica mexicana", "bachata", "salsa"]),
-    ("rap", ["hip-hop/rap", "hip-hop", "hip hop", "gangsta rap", "hardcore rap", "trap", "drill", "rap"]),
-    ("pop", ["dance-pop", "teen pop", "synth-pop", "indie pop", "electropop", "pop"]),
-    ("rnb", ["r&b/soul", "r&b", "soul", "neo-soul"]),
-    ("rock", ["alternative", "alt-rock", "metal", "hard rock", "punk", "indie rock", "rock"]),
-    ("edm", ["dance", "electronic", "edm", "house", "techno"]),
-    ("lofi", ["lo-fi", "chillhop", "ambient", "chill"]),
-    ("country", ["country"])
+    ("latin", ["urbano latino", "latin urban", "latin", "latino", "reggaeton", "música mexicana", "regional mexicano", "musica mexicana", "bachata", "salsa", "corridos"]),
+    ("rap", ["hip-hop/rap", "hip-hop", "hip hop", "gangsta rap", "hardcore rap", "trap", "drill", "rap", "dirty south"]),
+    ("pop", ["dance-pop", "teen pop", "synth-pop", "indie pop", "electropop", "k-pop", "pop"]),
+    ("rnb", ["r&b/soul", "r&b", "soul", "neo-soul", "contemporary r&b"]),
+    ("rock", ["alternative", "alt-rock", "metal", "hard rock", "punk", "indie rock", "grunge", "rock"]),
+    ("edm", ["dance", "electronic", "edm", "house", "techno", "dubstep", "trance"]),
+    ("lofi", ["lo-fi", "chillhop", "ambient", "chill", "study beats"]),
+    ("country", ["country", "americana", "bluegrass"])
 ]
 
 CATEGORY_TO_FAMILY = {
     "hiphop_central": "rap",
     "rap_trap": "rap",
     "drill_underground": "rap",
-    "viral_remix": "pop",
+    "viral_remix": "rap",
     "pop_hits": "pop",
     "rnb_soul": "rnb",
     "latin_fire": "latin",
@@ -755,8 +781,8 @@ def init_genre_catalog():
     cat = load_categories_catalog()
     cat_order = [
         ("spotify", "hiphop_central"), ("youtube", "rap_trap"), ("youtube", "drill_underground"),
-        ("spotify", "latin_fire"), ("spotify", "pop_hits"), ("spotify", "rnb_soul"),
-        ("spotify", "edm_dance"), ("youtube", "rock_alt"), ("youtube", "chill_lofi"), ("youtube", "viral_remix")
+        ("youtube", "viral_remix"), ("spotify", "latin_fire"), ("spotify", "pop_hits"),
+        ("spotify", "rnb_soul"), ("spotify", "edm_dance"), ("youtube", "rock_alt"), ("youtube", "chill_lofi")
     ]
     for src, cname in cat_order:
         fam = CATEGORY_TO_FAMILY.get(cname)
@@ -770,90 +796,258 @@ def init_genre_catalog():
             FAMILY_TO_TRACKS[fam][src].append(t_copy)
             art = t.get("artist", "")
             if art:
-                clean_art = re.split(r'\s*(?:feat\.?|ft\.?|&|,|x)\s+', art, flags=re.IGNORECASE)[0].strip()
-                if clean_art and len(clean_art) > 1:
-                    low = clean_art.lower()
-                    if low not in ARTIST_TO_FAMILY:
-                        ARTIST_TO_FAMILY[low] = fam
-                        FAMILY_TO_ARTISTS[fam].add(clean_art)
+                for sub_art in re.split(r'\s*(?:feat\.?|ft\.?|&|,|x)\s+', art, flags=re.IGNORECASE):
+                    clean_art = sub_art.strip()
+                    if clean_art and len(clean_art) > 1:
+                        low = clean_art.lower()
+                        if low not in ARTIST_TO_FAMILY:
+                            ARTIST_TO_FAMILY[low] = fam
+                            FAMILY_TO_ARTISTS[fam].add(clean_art)
                 if art.lower() not in ARTIST_TO_FAMILY:
                     ARTIST_TO_FAMILY[art.lower()] = fam
                     FAMILY_TO_ARTISTS[fam].add(art)
     GENRE_CATALOG_INITIALIZED = True
     log(f"Genre catalog initialized: {len(ARTIST_TO_FAMILY)} artists indexed across {len(FAMILY_TO_ARTISTS)} genre families.")
 
+def _match_genre_tag(raw_genre):
+    rg = (raw_genre or "").lower()
+    if not rg:
+        return None
+    for fam, tags in GENRE_FAMILIES:
+        for tag in tags:
+            if tag in rg:
+                return fam
+    return None
+
 def detect_genre_family(seed_title, seed_artist):
     init_genre_catalog()
-    raw_art = (seed_artist or "").strip()
-    if not raw_art:
-        return "rap"
+    clean_title, primary_art, sec_arts = parse_track_metadata(seed_title, seed_artist)
+    candidates = [primary_art] + sec_arts + [(seed_artist or "").strip()]
 
-    art_low = raw_art.lower()
-    if art_low in ARTIST_TO_FAMILY:
-        return ARTIST_TO_FAMILY[art_low]
+    for cand in candidates:
+        c_low = (cand or "").strip().lower()
+        if not c_low or c_low == "unknown artist":
+            continue
+        if c_low in ARTIST_TO_FAMILY:
+            return ARTIST_TO_FAMILY[c_low]
+        for known_art, fam in ARTIST_TO_FAMILY.items():
+            if len(known_art) >= 4 and (known_art == c_low or (known_art in c_low and len(c_low) - len(known_art) < 8)):
+                ARTIST_TO_FAMILY[c_low] = fam
+                return fam
 
-    primary_art = re.split(r'\s*(?:feat\.?|ft\.?|&|,|x)\s+', raw_art, flags=re.IGNORECASE)[0].strip()
-    if primary_art:
-        p_low = primary_art.lower()
-        if p_low in ARTIST_TO_FAMILY:
-            return ARTIST_TO_FAMILY[p_low]
+    # Real-time Apple iTunes Search API resolution on true primary artist (never raw channel name)
+    query_art = primary_art if (primary_art and primary_art.lower() != "unknown artist") else ""
+    if query_art:
+        try:
+            url = f"https://itunes.apple.com/search?term={urllib.parse.quote(query_art)}&entity=musicArtist&limit=2"
+            r = STREAM_SESSION.get(url, timeout=2.5)
+            if r.status_code == 200:
+                results = r.json().get("results", [])
+                for item in results:
+                    fam = _match_genre_tag(item.get("primaryGenreName"))
+                    if fam:
+                        q_low = query_art.lower()
+                        ARTIST_TO_FAMILY[q_low] = fam
+                        FAMILY_TO_ARTISTS[fam].add(query_art)
+                        log(f"Detected genre '{fam}' (iTunes artist '{query_art}': '{item.get('primaryGenreName')}')")
+                        return fam
+        except Exception as e:
+            log(f"iTunes artist genre lookup failed for '{query_art}': {e}")
 
-    for known_art, fam in ARTIST_TO_FAMILY.items():
-        if len(known_art) >= 4 and (known_art in art_low or art_low in known_art):
-            ARTIST_TO_FAMILY[art_low] = fam
+    # Song-level iTunes fallback when channel/artist alone wasn't matched
+    song_q = f"{query_art} {clean_title}".strip()
+    if song_q and len(song_q) >= 4:
+        try:
+            url = f"https://itunes.apple.com/search?term={urllib.parse.quote(song_q)}&media=music&entity=song&limit=1"
+            r = STREAM_SESSION.get(url, timeout=2.5)
+            if r.status_code == 200:
+                results = r.json().get("results", [])
+                if results:
+                    fam = _match_genre_tag(results[0].get("primaryGenreName"))
+                    if fam:
+                        if query_art:
+                            ARTIST_TO_FAMILY[query_art.lower()] = fam
+                            FAMILY_TO_ARTISTS[fam].add(query_art)
+                        return fam
+        except Exception:
+            pass
+
+    # Keyword detection (no blind default to rap for unknown artists!)
+    t_low = f"{seed_title or ''} {seed_artist or ''}".lower()
+    keyword_rules = [
+        ("latin", ("reggaeton", "bachata", "corridos", "salsa", "urbano latino", "musica mexicana", "dembow")),
+        ("lofi", ("lofi", "lo-fi", "chillhop", "study beat", "sleep beat")),
+        ("rock", ("rock", "metal", "punk", "grunge", "alt rock", "guitar")),
+        ("edm", ("edm", "house mix", "techno", "dubstep", "electronic", "synthwave")),
+        ("country", ("country", "nashville", "bluegrass")),
+        ("rnb", ("r&b", "rnb", "neo soul", "slow jams")),
+        ("pop", ("synthpop", "dance pop", "pop hits")),
+        ("rap", ("drill", "freestyle", "rap", "trap", "hip hop", "hiphop"))
+    ]
+    for fam, kws in keyword_rules:
+        if any(kw in t_low for kw in kws):
             return fam
 
-    # Real-time Apple iTunes Search API resolution
+    return "unknown"
+
+def get_deezer_similar_artists(artist_name, limit=8):
+    """Fetch closely related artists in the exact sub-genre/era via Deezer related-artist graph."""
+    clean_name = (artist_name or "").strip()
+    if not clean_name or clean_name.lower() == "unknown artist":
+        return []
+    key = clean_name.lower()
+    now = time.time()
+    with REC_CACHE_LOCK:
+        cached = SIMILAR_ARTISTS_CACHE.get(key)
+        if cached and now - cached[0] < 7200:
+            return list(cached[1])[:limit]
+
+    similar = []
     try:
-        query_art = primary_art or raw_art
-        url = f"https://itunes.apple.com/search?term={urllib.parse.quote(query_art)}&entity=musicArtist&limit=1"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=2.5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            results = data.get("results", [])
-            if results:
-                raw_genre = (results[0].get("primaryGenreName") or "").lower()
-                for fam, tags in GENRE_FAMILIES:
-                    for tag in tags:
-                        if tag in raw_genre:
-                            ARTIST_TO_FAMILY[art_low] = fam
-                            FAMILY_TO_ARTISTS[fam].add(raw_art)
-                            log(f"Detected genre '{fam}' (iTunes: '{raw_genre}') for artist '{raw_art}'")
-                            return fam
+        r1 = STREAM_SESSION.get(
+            f"https://api.deezer.com/search/artist?q={urllib.parse.quote(clean_name)}&limit=1",
+            timeout=2.8
+        )
+        if r1.status_code == 200:
+            artists = r1.json().get("data") or []
+            if artists:
+                aid = artists[0].get("id")
+                r2 = STREAM_SESSION.get(
+                    f"https://api.deezer.com/artist/{aid}/related?limit={limit}",
+                    timeout=2.8
+                )
+                if r2.status_code == 200:
+                    similar = [a["name"] for a in (r2.json().get("data") or []) if a.get("name")]
     except Exception as e:
-        log(f"iTunes genre lookup failed for '{raw_art}': {e}")
+        log(f"Deezer related-artist lookup skipped for '{clean_name}': {e}")
 
-    # Fallback keyword detection
-    t_low = (seed_title or "").lower()
-    rap_keywords = ("drill", "freestyle", "rap", "trap", "hip hop", "hiphop", "prod by", "beat", "instrumental", "type beat")
-    latin_keywords = ("reggaeton", "bachata", "corridos", "salsa", "remix latino", "musica mexicana")
-    pop_keywords = ("pop", "acoustic", "radio edit")
-    rock_keywords = ("rock", "guitar", "metal", "punk", "hardcore")
+    with REC_CACHE_LOCK:
+        if len(SIMILAR_ARTISTS_CACHE) > 200:
+            SIMILAR_ARTISTS_CACHE.clear()
+        SIMILAR_ARTISTS_CACHE[key] = (now, similar)
+    return similar[:limit]
 
-    for kw in latin_keywords:
-        if kw in t_low or kw in art_low:
-            ARTIST_TO_FAMILY[art_low] = "latin"
-            return "latin"
+def get_youtube_mix_radio(video_id, limit=20):
+    """Extract YouTube's curated Up-Next / RD Mix radio graph for a seed video ID."""
+    vid = (video_id or "").strip()
+    if not vid or vid.startswith("sp-") or len(vid) != 11:
+        return []
+    now = time.time()
+    with REC_CACHE_LOCK:
+        cached = YT_MIX_CACHE.get(vid)
+        if cached and now - cached[0] < 1800:
+            return [dict(item) for item in cached[1]]
 
-    for kw in rap_keywords:
-        if kw in t_low or kw in art_low:
-            ARTIST_TO_FAMILY[art_low] = "rap"
-            return "rap"
+    tracks = []
+    try:
+        opts = {
+            'quiet': True,
+            'no_warnings': True,
+            'extract_flat': True,
+            'skip_download': True,
+            'ignoreerrors': True,
+            'playlistend': limit
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}&list=RD{vid}", download=False)
+        for e in (info or {}).get("entries", []):
+            eid = e.get("id") if e else None
+            if not eid or eid == vid:
+                continue
+            dur = e.get("duration")
+            if dur:
+                m, s = divmod(int(dur), 60)
+                h, m = divmod(m, 60)
+                dur_str = f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+            else:
+                dur_str = "3:30"
+            tracks.append({
+                "id": eid,
+                "source": "youtube",
+                "title": e.get("title") or "Unknown Title",
+                "artist": e.get("uploader") or e.get("channel") or "Unknown Artist",
+                "duration": dur_str,
+                "thumbnail": e.get("thumbnail") or f"https://i.ytimg.com/vi/{eid}/hqdefault.jpg",
+                "_from_mix": True
+            })
+    except Exception as e:
+        log(f"YouTube RD Mix extraction skipped for {vid}: {e}")
 
-    for kw in rock_keywords:
-        if kw in t_low or kw in art_low:
-            ARTIST_TO_FAMILY[art_low] = "rock"
-            return "rock"
+    with REC_CACHE_LOCK:
+        if len(YT_MIX_CACHE) > 100:
+            YT_MIX_CACHE.clear()
+        YT_MIX_CACHE[vid] = (now, tracks)
+    return [dict(item) for item in tracks]
 
-    for kw in pop_keywords:
-        if kw in t_low or kw in art_low:
-            ARTIST_TO_FAMILY[art_low] = "pop"
-            return "pop"
+def _interleave_similar_tracks(candidates, primary_seed, max_items=20):
+    """Order recommendations with similarity tiers, max-2 artist cap, and zero back-to-back same artist."""
+    p_seed_low = (primary_seed or "").strip().lower()
+    tier0 = []  # Related/similar artists (from Deezer / YT Mix RD)
+    tier1 = []  # Other songs by seed artist or same genre catalog
+    tier2 = []  # Backfill
 
-    ARTIST_TO_FAMILY[art_low] = "rap"
-    return "rap"
+    for c in candidates:
+        tier = c.pop("_sim_tier", 1)
+        if tier == 0:
+            tier0.append(c)
+        elif tier == 1:
+            tier1.append(c)
+        else:
+            tier2.append(c)
 
-def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube", exclude_ids=None):
+    random.shuffle(tier0)
+    random.shuffle(tier1)
+    random.shuffle(tier2)
+    ordered_pool = tier0 + tier1 + tier2
+
+    selected = []
+    artist_counts = {}
+    remaining = list(ordered_pool)
+    last_artist = ""
+
+    # Pass 1: strict max 2 per artist, never back-to-back same artist
+    while remaining and len(selected) < max_items:
+        picked_idx = -1
+        for i, cand in enumerate(remaining):
+            _, c_pri, _ = parse_track_metadata(cand.get("title", ""), cand.get("artist", ""))
+            art_key = (c_pri or "").lower()
+            cap = 2
+            if art_key and artist_counts.get(art_key, 0) >= cap:
+                continue
+            if art_key and art_key == last_artist:
+                continue
+            picked_idx = i
+            break
+
+        if picked_idx == -1:
+            # Relax back-to-back constraint before relaxing max-2 artist cap
+            for i, cand in enumerate(remaining):
+                _, c_pri, _ = parse_track_metadata(cand.get("title", ""), cand.get("artist", ""))
+                art_key = (c_pri or "").lower()
+                if not art_key or artist_counts.get(art_key, 0) < 2:
+                    picked_idx = i
+                    break
+
+        if picked_idx == -1:
+            break
+
+        chosen = remaining.pop(picked_idx)
+        _, c_pri, _ = parse_track_metadata(chosen.get("title", ""), chosen.get("artist", ""))
+        art_key = (c_pri or "").lower()
+        artist_counts[art_key] = artist_counts.get(art_key, 0) + 1
+        last_artist = art_key
+        selected.append(chosen)
+
+    # Pass 2: only if under max_items (small artist pool), top up respecting non-consecutive order
+    if len(selected) < max_items and remaining:
+        for chosen in remaining:
+            if len(selected) >= max_items:
+                break
+            selected.append(chosen)
+
+    return selected
+
+def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube", exclude_ids=None, exclude_titles=None):
     if exclude_ids is None:
         exclude_ids = set()
     else:
@@ -869,101 +1063,111 @@ def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube"
     for h in history[:40]:
         if h.get("id"):
             exclude_ids.add(h["id"])
-
     for rid in list(RECENT_RECOMMENDED_IDS):
         exclude_ids.add(rid)
 
     clean_title, primary_seed, secondary_seeds = parse_track_metadata(seed_title, seed_artist)
     seed_family = detect_genre_family(seed_title, seed_artist)
-    log(f"Smart recommendations for '{seed_title}' by '{seed_artist}' -> Detected Genre Family: '{seed_family}'")
+    log(f"Smart Radio seed: '{clean_title}' | Primary: '{primary_seed}' | Genre: '{seed_family}' | Source: {source}")
 
-    # Sample sibling artists strictly from the SAME genre family
+    # Parallel similarity discovery: Deezer related artists + YouTube Mix RD radio (if YT seed)
+    is_sp_only = (source == "spotify")
+    is_yt_only = (source == "youtube")
+    is_mixed = not (is_sp_only or is_yt_only)
+
+    deezer_similars = []
+    mix_tracks = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as sim_exec:
+        f_dz = sim_exec.submit(get_deezer_similar_artists, primary_seed, 7)
+        f_mix = sim_exec.submit(get_youtube_mix_radio, seed_id, 20) if (not is_sp_only and seed_id and len(seed_id) == 11 and not seed_id.startswith("sp-")) else None
+        try:
+            deezer_similars = f_dz.result(timeout=3.2) or []
+        except Exception:
+            deezer_similars = []
+        if f_mix:
+            try:
+                mix_tracks = f_mix.result(timeout=3.2) or []
+            except Exception:
+                mix_tracks = []
+
+    # Supplement with same-genre catalog artists & taste favorites matching the SAME genre family
     fam_artists = [
         a for a in FAMILY_TO_ARTISTS.get(seed_family, [])
         if a.lower() != primary_seed.lower() and a.lower() not in [s.lower() for s in secondary_seeds]
-    ]
-    sampled_similars = []
-    if fam_artists:
-        sample_n = min(3, len(fam_artists))
-        sampled_similars = random.sample(fam_artists, sample_n)
+    ] if seed_family != "unknown" else []
 
     top_artists = sorted(taste.keys(), key=lambda a: taste[a], reverse=True)
     fav_candidates = [
         a for a in top_artists
         if a.lower() != primary_seed.lower()
         and a.lower() not in [s.lower() for s in secondary_seeds]
-        and ARTIST_TO_FAMILY.get(a.lower()) == seed_family  # ONLY match same genre
+        and seed_family != "unknown"
+        and ARTIST_TO_FAMILY.get(a.lower()) == seed_family
     ]
 
-    sampled_taste = []
-    if fav_candidates:
-        weights = [taste.get(a, 1) for a in fav_candidates]
-        sample_k = min(2, len(fav_candidates))
-        chosen = random.choices(fav_candidates, weights=weights, k=sample_k * 2)
-        for c in chosen:
-            if c not in sampled_taste:
-                sampled_taste.append(c)
-            if len(sampled_taste) >= sample_k:
-                break
+    sim_artists_ordered = []
+    seen_sim_low = {primary_seed.lower()}
+    for cand_a in (deezer_similars + secondary_seeds + fav_candidates[:2] + (random.sample(fam_artists, min(3, len(fam_artists))) if fam_artists else [])):
+        c_low = (cand_a or "").strip().lower()
+        if c_low and c_low not in seen_sim_low and c_low != "unknown artist":
+            seen_sim_low.add(c_low)
+            sim_artists_ordered.append(cand_a.strip())
 
-    # Strict platform routing: YouTube mode -> 100% YouTube, Spotify mode -> 100% Spotify.
-    # Only mixed/playlist mode queries and returns both platforms.
-    is_sp_only = (source == "spotify")
-    is_yt_only = (source == "youtube")
-    is_mixed = not (is_sp_only or is_yt_only)
+    # Cache verified related artists inside seed_family so compatibility accepts them cleanly
+    if seed_family != "unknown":
+        for sa in deezer_similars:
+            if sa.lower() not in ARTIST_TO_FAMILY:
+                ARTIST_TO_FAMILY[sa.lower()] = seed_family
 
+    # Build targeted platform queries emphasizing similar sibling artists first, plus other tracks by primary_seed
     sp_queries = []
     yt_queries = []
 
     if is_sp_only or is_mixed:
+        for sa in sim_artists_ordered[:5]:
+            sp_queries.append((sa, 0))
         if primary_seed and primary_seed.lower() != "unknown artist":
-            sp_queries.append(primary_seed)
-            if clean_title:
-                sp_queries.append(f"{primary_seed} {clean_title}")
-        else:
-            sp_queries.append(f"{seed_family} hits")
-        for sim in sampled_similars:
-            sp_queries.append(sim)
-        if secondary_seeds:
-            sp_queries.append(secondary_seeds[0])
-        for tfav in sampled_taste:
-            sp_queries.append(tfav)
+            sp_queries.append((primary_seed, 1))
+        elif seed_family != "unknown":
+            sp_queries.append((f"{seed_family} top hits", 1))
 
     if is_yt_only or is_mixed:
-        if primary_seed and primary_seed.lower() != "unknown artist":
-            yt_queries.append(f"{primary_seed} official audio")
-            yt_queries.append(f"{primary_seed} songs")
-        else:
-            yt_queries.append(f"{seed_family} music songs")
-        for sim in sampled_similars:
-            yt_queries.append(f"{sim} official audio")
-        if secondary_seeds:
-            yt_queries.append(secondary_seeds[0])
-        for tfav in sampled_taste:
-            yt_queries.append(f"{tfav} songs")
+        yt_need = 4 if len(mix_tracks) < 10 else 3
+        for sa in sim_artists_ordered[:yt_need]:
+            yt_queries.append((f"{sa} official audio", 0))
+        if len(mix_tracks) < 8 and primary_seed and primary_seed.lower() != "unknown artist":
+            yt_queries.append((f"{primary_seed} official audio", 1))
 
     raw_sp = []
     raw_yt = []
 
-    def run_sp(q):
-        try:
-            return search_spotify(q, max_results=8)
-        except Exception:
-            return []
+    # Tag Mix Radio tracks cleanly (tier 0 if different artist, tier 1 if same seed artist)
+    for mt in mix_tracks:
+        _, mt_pri, _ = parse_track_metadata(mt.get("title", ""), mt.get("artist", ""))
+        mt["_sim_tier"] = 1 if (primary_seed and mt_pri.lower() == primary_seed.lower()) else 0
+        raw_yt.append(mt)
 
-    def run_yt(q):
-        try:
-            return search_youtube(q, max_results=8)
-        except Exception:
-            return []
+    def run_sp_tagged(q_tier):
+        q, tier = q_tier
+        res = search_spotify(q, max_results=6)
+        for item in res:
+            item["_sim_tier"] = tier
+        return res
+
+    def run_yt_tagged(q_tier):
+        q, tier = q_tier
+        res = search_youtube(q, max_results=6)
+        for item in res:
+            item["_sim_tier"] = tier
+        return res
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
-        f_sp = [executor.submit(run_sp, q) for q in sp_queries[:4]] if (is_sp_only or is_mixed) else []
-        f_yt = [executor.submit(run_yt, q) for q in yt_queries[:4]] if (is_yt_only or is_mixed) else []
+        f_sp = [executor.submit(run_sp_tagged, qt) for qt in sp_queries[:5]] if (is_sp_only or is_mixed) else []
+        f_yt = [executor.submit(run_yt_tagged, qt) for qt in yt_queries[:4]] if (is_yt_only or is_mixed) else []
 
         all_futures = f_sp + f_yt
         if all_futures:
-            done, _ = concurrent.futures.wait(all_futures, timeout=3.5)
+            done, _ = concurrent.futures.wait(all_futures, timeout=3.8)
             for f in f_sp:
                 if f in done:
                     try:
@@ -980,19 +1184,18 @@ def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube"
     seen_ids = set(exclude_ids or [])
     if seed_id:
         seen_ids.add(seed_id)
-    seen_title_keys = set()
-    seed_keys = get_song_title_keys(seed_title, seed_artist)
-    seen_title_keys.update(seed_keys)
 
-    try:
-        lib = load_library_from_disk()
-        for item in lib.get("history", [])[:30]:
-            if item.get("id"):
-                seen_ids.add(item["id"])
-            h_keys = get_song_title_keys(item.get("title", ""), item.get("artist", ""))
-            seen_title_keys.update(h_keys)
-    except Exception:
-        pass
+    seen_title_keys = set(exclude_titles or [])
+    seen_title_keys.update(get_song_title_keys(seed_title, seed_artist))
+    seen_title_keys.update(list(RECENT_RECOMMENDED_KEYS))
+
+    for item in history[:40]:
+        if item.get("id"):
+            seen_ids.add(item["id"])
+        seen_title_keys.update(get_song_title_keys(item.get("title", ""), item.get("artist", "")))
+
+    sim_lower_set = {s.lower() for s in sim_artists_ordered} | ({primary_seed.lower()} if primary_seed else set())
+    non_song_noise = ("type beat", "instrumental", "karaoke", "reaction", "podcast", "interview", "full album", "1 hour", "playlist mix")
 
     def is_valid_song_duration(dur_str):
         if not dur_str or dur_str == "Live" or dur_str == "Studio":
@@ -1002,39 +1205,53 @@ def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube"
             return False
         if len(parts) == 2:
             try:
-                m = int(parts[0])
-                s = int(parts[1])
-                if m > 12:
-                    return False
-                if m == 0 and s < 25:
+                m, s = int(parts[0]), int(parts[1])
+                if m > 10 or (m == 0 and s < 30):
                     return False
             except ValueError:
                 return False
         return True
 
-    def is_candidate_genre_compatible(c):
-        c_art = (c.get("artist") or "").lower()
-        if not c_art:
+    def is_candidate_genre_compatible(c, strict=False):
+        t_low = (c.get("title") or "").lower()
+        if any(noise in t_low for noise in non_song_noise):
+            return False
+        if c.get("_from_mix"):
             return True
-        c_primary = re.split(r'\s*(?:feat\.?|ft\.?|&|,|x)\s+', c_art, flags=re.IGNORECASE)[0].strip()
-        fam = ARTIST_TO_FAMILY.get(c_art) or ARTIST_TO_FAMILY.get(c_primary)
-        if fam and fam != seed_family:
+
+        _, c_primary, c_secs = parse_track_metadata(c.get("title", ""), c.get("artist", ""))
+        c_pri_low = (c_primary or "").lower()
+        c_raw_low = (c.get("artist") or "").lower()
+
+        if c_pri_low in sim_lower_set or any(sa in c_raw_low for sa in sim_lower_set if len(sa) >= 4):
+            return True
+
+        if seed_family == "unknown":
+            return not strict
+
+        fam = ARTIST_TO_FAMILY.get(c_pri_low) or ARTIST_TO_FAMILY.get(c_raw_low)
+        if fam:
+            return fam == seed_family
+
+        if strict:
             return False
 
+        # Cross-genre safety guard for unindexed candidates
         if seed_family == "rap":
-            banned_latin = ("bad bunny", "feid", "karol g", "ozuna", "peso pluma", "rauw alejandro", "anuel aa", "j balvin", "maluma", "rosalía", "daddy yankee", "bomba estéreo")
-            banned_pop = ("taylor swift", "harry styles", "dua lipa", "olivia rodrigo", "ed sheeran", "katy perry", "bts", "billie eilish", "sabrina carpenter", "chappell roan")
-            for b in banned_latin + banned_pop:
-                if b in c_art:
-                    return False
+            banned = ("bad bunny", "feid", "karol g", "ozuna", "peso pluma", "rauw alejandro", "anuel aa", "j balvin", "maluma", "daddy yankee", "taylor swift", "harry styles", "dua lipa", "olivia rodrigo", "ed sheeran", "katy perry", "bts", "sabrina carpenter", "chappell roan", "morgan wallen", "luke combs")
+            if any(b in c_raw_low or b in t_low for b in banned):
+                return False
+        elif seed_family == "pop":
+            banned = ("king von", "lil durk", "pooh shiesty", "nba youngboy", "fivio foreign", "peso pluma")
+            if any(b in c_raw_low or b in t_low for b in banned):
+                return False
         elif seed_family == "latin":
-            banned_rap = ("lil baby", "king von", "tee grizzley", "durk", "polo g", "pop smoke")
-            for b in banned_rap:
-                if b in c_art:
-                    return False
+            banned = ("king von", "lil baby", "polo g", "pop smoke", "morgan wallen", "taylor swift")
+            if any(b in c_raw_low or b in t_low for b in banned):
+                return False
         return True
 
-    def process_bucket(raw_list):
+    def process_bucket(raw_list, strict_genre=False):
         cleaned = []
         for c in raw_list:
             cid = c.get("id")
@@ -1043,11 +1260,11 @@ def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube"
                 continue
             if cid in seen_ids:
                 continue
-            if not is_candidate_genre_compatible(c):
+            if not is_candidate_genre_compatible(c, strict=strict_genre):
                 continue
 
             c_keys = get_song_title_keys(c.get("title", ""), c.get("artist", ""))
-            if is_duplicate_song(c_keys, seen_title_keys):
+            if not c_keys or is_duplicate_song(c_keys, seen_title_keys):
                 continue
 
             seen_ids.add(cid)
@@ -1058,73 +1275,75 @@ def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube"
     sp_pool = process_bucket(raw_sp) if (is_sp_only or is_mixed) else []
     yt_pool = process_bucket(raw_yt) if (is_yt_only or is_mixed) else []
 
-    # Category-locked backfill from local catalog
-    fam_tracks = FAMILY_TO_TRACKS.get(seed_family, {"spotify": [], "youtube": []})
-    fam_sp_backfill = fam_tracks.get("spotify", [])
-    fam_yt_backfill = fam_tracks.get("youtube", [])
+    # Same-genre catalog backfill ONLY (never cross-genre random tracks)
+    if seed_family != "unknown":
+        fam_tracks = FAMILY_TO_TRACKS.get(seed_family, {"spotify": [], "youtube": []})
+        if (is_sp_only or is_mixed) and len(sp_pool) < 10 and fam_tracks.get("spotify"):
+            bf = [dict(x, _sim_tier=2) for x in fam_tracks["spotify"]]
+            random.shuffle(bf)
+            sp_pool.extend(process_bucket(bf, strict_genre=True))
+        if (is_yt_only or is_mixed) and len(yt_pool) < 10 and fam_tracks.get("youtube"):
+            bf = [dict(x, _sim_tier=2) for x in fam_tracks["youtube"]]
+            random.shuffle(bf)
+            yt_pool.extend(process_bucket(bf, strict_genre=True))
 
-    if (is_sp_only or is_mixed) and len(sp_pool) < 12 and fam_sp_backfill:
-        shuffled_sp_bf = list(fam_sp_backfill)
-        random.shuffle(shuffled_sp_bf)
-        sp_pool.extend(process_bucket(shuffled_sp_bf))
+    # Strict genre-locked fallback from featured ONLY if still thin AND genre confirmed
+    if (is_sp_only or is_mixed) and len(sp_pool) < 6:
+        bf_sp = [dict(x, _sim_tier=2) for x in SPOTIFY_FEATURED]
+        sp_pool.extend(process_bucket(bf_sp, strict_genre=(seed_family != "unknown")))
+    if (is_yt_only or is_mixed) and len(yt_pool) < 6:
+        bf_yt = [dict(x, _sim_tier=2) for x in YOUTUBE_FEATURED]
+        yt_pool.extend(process_bucket(bf_yt, strict_genre=(seed_family != "unknown")))
 
-    if (is_yt_only or is_mixed) and len(yt_pool) < 12 and fam_yt_backfill:
-        shuffled_yt_bf = list(fam_yt_backfill)
-        random.shuffle(shuffled_yt_bf)
-        yt_pool.extend(process_bucket(shuffled_yt_bf))
+    sp_ordered = _interleave_similar_tracks(sp_pool, primary_seed, max_items=20) if sp_pool else []
+    yt_ordered = _interleave_similar_tracks(yt_pool, primary_seed, max_items=20) if yt_pool else []
 
-    # General backfill only if still below 10 (guaranteed genre-filtered)
-    if (is_sp_only or is_mixed) and len(sp_pool) < 10:
-        sp_pool.extend(process_bucket(SPOTIFY_FEATURED))
-    if (is_yt_only or is_mixed) and len(yt_pool) < 10:
-        yt_pool.extend(process_bucket(YOUTUBE_FEATURED))
-
-    random.shuffle(sp_pool)
-    random.shuffle(yt_pool)
-
-    # Assign informative reasons
-    for c in sp_pool:
+    for c in sp_ordered:
         c["source"] = "spotify"
-        cartist = (c.get("artist") or "").lower()
-        if primary_seed and primary_seed.lower() in cartist:
+        c.pop("_from_mix", None)
+        _, c_pri, _ = parse_track_metadata(c.get("title", ""), c.get("artist", ""))
+        if primary_seed and primary_seed.lower() in (c.get("artist") or "").lower():
             c["reason"] = f"Spotify • More from {primary_seed}"
+        elif deezer_similars and any(s.lower() == c_pri.lower() for s in deezer_similars):
+            c["reason"] = f"Spotify • Similar to {primary_seed}"
         else:
-            c["reason"] = f"Spotify • Similar to {primary_seed}" if primary_seed else f"Spotify • Top {seed_family.capitalize()}"
+            c["reason"] = f"Spotify • {c_pri} ({seed_family.upper()})" if seed_family != "unknown" else f"Spotify • Radio for {primary_seed}"
 
-    for c in yt_pool:
+    for c in yt_ordered:
         c["source"] = "youtube"
-        cartist = (c.get("artist") or "").lower()
-        if primary_seed and primary_seed.lower() in cartist:
+        c.pop("_from_mix", None)
+        _, c_pri, _ = parse_track_metadata(c.get("title", ""), c.get("artist", ""))
+        if primary_seed and primary_seed.lower() in (c.get("artist") or "").lower():
             c["reason"] = f"YouTube • More from {primary_seed}"
+        elif deezer_similars and any(s.lower() == c_pri.lower() for s in deezer_similars):
+            c["reason"] = f"YouTube • Similar to {primary_seed}"
         else:
-            c["reason"] = f"YouTube • Similar to {primary_seed}" if primary_seed else f"YouTube • Trending {seed_family.capitalize()}"
+            c["reason"] = f"YouTube • {seed_family.capitalize()} Radio" if seed_family != "unknown" else f"YouTube • Radio for {primary_seed}"
 
-    # Strict platform mode: Spotify mode returns 100% Spotify tracks; YouTube mode returns 100% YouTube tracks
-    if is_sp_only:
-        for c in sp_pool[:20]:
+    def _record_rec_history(recs):
+        for c in recs:
             RECENT_RECOMMENDED_IDS.append(c["id"])
-        return sp_pool[:20]
+            for k in get_song_title_keys(c.get("title", ""), c.get("artist", "")):
+                RECENT_RECOMMENDED_KEYS.append(k)
+
+    if is_sp_only:
+        _record_rec_history(sp_ordered[:20])
+        return sp_ordered[:20]
 
     if is_yt_only:
-        for c in yt_pool[:20]:
-            RECENT_RECOMMENDED_IDS.append(c["id"])
-        return yt_pool[:20]
+        _record_rec_history(yt_ordered[:20])
+        return yt_ordered[:20]
 
-    # Mixed mode: interleaved 50/50 balance (only for playlist context or explicit mixed mode)
     interleaved = []
-    first_pool = sp_pool
-    second_pool = yt_pool
-
+    first_pool = list(sp_ordered)
+    second_pool = list(yt_ordered)
     while first_pool or second_pool:
         if first_pool:
-            c = first_pool.pop(0)
-            interleaved.append(c)
-            RECENT_RECOMMENDED_IDS.append(c["id"])
+            interleaved.append(first_pool.pop(0))
         if second_pool:
-            c = second_pool.pop(0)
-            interleaved.append(c)
-            RECENT_RECOMMENDED_IDS.append(c["id"])
+            interleaved.append(second_pool.pop(0))
 
+    _record_rec_history(interleaved[:20])
     return interleaved[:20]
 
 def log(msg):
@@ -2460,8 +2679,13 @@ class DualStreamHandler(http.server.SimpleHTTPRequestHandler):
             src = params.get("source", ["youtube"])[0]
             raw_ex = params.get("exclude_ids", [""])[0]
             exclude_ids = [x.strip() for x in raw_ex.split(",") if x.strip()]
+            raw_ext = params.get("exclude_titles", [""])[0]
+            exclude_titles = [x.strip() for x in raw_ext.split(",") if x.strip()]
 
-            recs = get_smart_recommendations(seed_id, seed_title, seed_artist, source=src, exclude_ids=exclude_ids)
+            recs = get_smart_recommendations(
+                seed_id, seed_title, seed_artist,
+                source=src, exclude_ids=exclude_ids, exclude_titles=exclude_titles
+            )
             if recs:
                 queue_preload_batch(recs[:3])
 

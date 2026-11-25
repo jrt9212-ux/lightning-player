@@ -1,27 +1,37 @@
-# Execution Plan: Zero-Buffering Pure-Audio Streaming Engine
+# Execution Plan: Smart Similarity Radio, Context-Aware Shuffle & Duplicate Elimination
 
-## 1. Root Cause Bottlenecks Identified & Eliminated
-- **Slow Multi-Client Fallback & Video-Muxed MP4 Fallbacks**:
-  - `get_thread_stream_ydl()` used `['mweb', 'android', 'ios', 'web']` with restrictive format strings, wasting 3–15s on failing JS/PoToken clients and frequently falling back to huge muxed H.264 video+audio MP4 files (`itag 18`), causing 20s startup buffering.
-- **Shuffle Preload Mismatch Bug**:
-  - `ensureNextTrackPreloaded()` picked one random song onto `standbyDeck`, then `playNextTrack()` rolled a different random song when skipping/finishing, discarding the preloaded standby buffer ~96% of the time in Shuffle mode.
-- **Per-Request Cold TLS + Missing Head Cache + Stutter Trims**:
-  - Every HTTP range request opened a fresh `urllib.request.urlopen()` socket without keep-alive or head-byte RAM caching, while duplicate concurrent `yt-dlp` extractions ran on `/api/preload` + `/api/stream` and `EmptyWorkingSet` ran inside hot path calls.
+## 1. Root Cause Issues Identified & Eliminated
+- **Random Cross-Genre Jumps on Shuffle & Next**:
+  - Playing from `Discover -> All Categories` (140+ mixed-genre tracks) or clicking a specific category pill (`renderDiscoverContent`) left `state.currentList` populated with all mixed genres, causing Shuffle and Next to pick random Lo-Fi, Rock, Pop, or Latin songs instead of querying similar artists/songs.
+- **Featured Artist Priority Bug (`parse_track_metadata`)**:
+  - Tracks like `MÍA (feat. Drake)` by `Bad Bunny` appended featured artists *before* the primary artist, misclassifying Latin/Pop songs as `Drake` (Rap).
+- **Duplicate Remixes / Slowed Uploads Slipping Through**:
+  - Searches & radios did not strip non-parenthesized version tags (`slowed`, `reverb`, `sped up`, `lyrics`, `nightcore`, `8d audio`, `bass boosted`), allowing multiple versions of the exact same song to play consecutively.
+- **Stale Radio Queue & Async Discover/Search Race**:
+  - Switching genres/artists left the previous artist's `smartAutoplayQueue` untouched until empty, and rapid source switches + searches allowed stale Discover responses to overwrite Search results.
 
-## 2. Implemented Optimizations
-- **`app.py` (Backend Audio Pipeline)**:
-  - **Pure-Audio Extraction (`tv_embedded`)**: Configured `get_thread_stream_ydl()` to use `['tv_embedded']` and `_pick_fastest_audio_format()`, selecting lightweight `itag 140` `m4a` audio-only streams (~1.3s cold extraction vs 3–15s+, ~3MB vs 25MB+ muxed MP4).
-  - **768KB LRU RAM Head Buffer (`AUDIO_HEAD_CACHE`)**: Keeps the first 768KB (~45 seconds of AAC audio + MP4 headers) of up to 20 tracks hot in RAM; serves matching HTTP Range slices in **~1ms** and seamlessly pipes remaining tail bytes over a persistent keep-alive `requests.Session` pool (`pool_connections=32, pool_maxsize=32`).
-  - **In-Flight Deduplication**: Added `INFLIGHT_RESOLVE`, `INFLIGHT_STREAM`, and `INFLIGHT_HEAD` event barriers so overlapping preload/playback requests share one extraction.
-  - **4-Worker Parallel Preloader & `/api/preload_batch`**: Pre-warms top startup tracks, visible tracks, and upcoming songs in parallel without blocking HTTP workers (`ThreadPooledHTTPServer max_workers=16`).
-- **`client/player.js` (Frontend Dual-Deck Engine)**:
-  - **Deterministic Candidate Locking (`committedNextTrack`)**: Both Shuffle and Sequential preloads commit the exact upcoming candidate so `playNextTrack()` hits `standbyDeck` (`executeDeckSwapAndPlay`) 100% of the time.
-  - **Instant Ready Trigger (`canSwapStandby`)**: Swaps as soon as `loadeddata`/`canplay` (`readyState >= 2`) fires, starts preloading immediately inside `playTrackImmediately` & `executeDeckSwapAndPlay`, and batch pre-warms top 4 visible tracks (`renderTrackList`) and top 2 live search suggestions (`renderSearchDropdown`).
+## 2. Architecture & Fixes Implemented
+- **`app.py` (Neural Mix Graph + Related Artist Similarity Engine)**:
+  - Fixed `parse_track_metadata()` priority order: `title_prefix -> main artist -> featured artists`.
+  - Fixed `CATEGORY_TO_FAMILY["viral_remix"]` to `"rap"` matching actual catalog tracks, and stopped `detect_genre_family()` from defaulting unknown artists into `"rap"`.
+  - Added **Deezer Related Artists (`get_deezer_similar_artists`)** and **YouTube Mix `RD` Neural Radio (`get_youtube_mix_radio`)**, executed concurrently with genre-compatibility filtering.
+  - Added `_interleave_similar_tracks()`: enforces tiered similarity ranking, max-2 artist cap per batch, and zero consecutive same-artist repeats.
+  - Upgraded `_VERSION_NOISE_RE`, `get_song_title_keys()`, and `RECENT_RECOMMENDED_KEYS` + frontend `exclude_titles` filtering.
+- **`client/player.js` (Context-Aware Smart Shuffle & Instant Seed Flushing)**:
+  - Fixed `renderDiscoverContent()` so single category pills bind `state.currentList` strictly to that category.
+  - Added `shouldUseSimilarityRadio()`: routes `All Categories`, `Search`, `Live Popup`, and `Recently Listened` straight into Similarity Radio (`smartAutoplayQueue`) for both Shuffle and Next; keeps focused single-genre categories, saved playlists, and Liked Songs cohesive with `pickSmartShuffleFromPool()` (anti-duplicate + anti-back-to-back artist).
+  - Flushes stale `smartAutoplayQueue`, bumps `smartFetchSeq`, and aborts old `/api/recommendations` calls on manual track click or artist change.
+  - Added sequence guards (`discoverFetchSeq`, `searchExecSeq`) to prevent Discover/Search races.
 
-## 3. Verified Benchmark Results
-- **Cold Pure-Audio Extraction**: `1.31s` (`itag 140 m4a`, verified via `scratch/verify_instant_playback.py`).
-- **Parallel 768KB Head Pre-Buffer (2 tracks)**: `1.55s` (`786,432 / 4,261,524 bytes`).
-- **Cached `/api/stream` Delivery**: **`1.1ms`** (`HTTP 206`, verified on both source server and compiled `Lightning Player.exe`).
-- **RAM -> Network Tail Boundary Splice**: `16ms` (`200,001 bytes`).
-- **Shuffled Track Skip (`#nextBtn`) in Headless Edge**: **`47ms`** to full duration decode & playback readiness (`Feel Good Inc.`, `3:59`).
-- **Regression Check**: `scratch/verify_drag_and_suggest.py` passed cleanly after all edits.
+## 3. Verified Test Suite Results
+- **`scratch/verify_smart_radio.py`**:
+  - YouTube Rap (`FE!N`) -> `Kendrick Lamar`, `Don Toliver`, `21 Savage` (`consec=0`, zero FE!N remixes).
+  - Spotify Rap (`FE!N`) -> `Metro Boomin`, `YFN Lucci`, `Don Toliver`, `SZA` (`0.32s`).
+  - Spotify Pop (`Taylor Swift - Cruel Summer`) -> `Shawn Mendes`, `Miley Cyrus`, `Sabrina Carpenter`, `Demi Lovato` (`0.65s`).
+  - Spotify Latin (`Bad Bunny - MÍA feat. Drake`) -> `Rauw Alejandro`, `Myke Towers`, `ROSALÍA`, `J Balvin` (`0.65s`).
+  - YouTube Rock (`Linkin Park - Numb`) -> `OneRepublic`, `Thirty Seconds To Mars`, `Dead By Sunrise`, `Hoobastank` (`1.95s`).
+  - Headless Edge CDP Search -> Shuffle Next: *Taylor Swift - Cruel Summer* skipped cleanly to *Sabrina Carpenter - Taste* (`Playing`).
+- **Regression & Frozen Binary Verification**:
+  - `scratch/verify_drag_and_suggest.py`: All drag-region & live search popup checks passed.
+  - `scratch/verify_instant_playback.py`: `1.4ms` RAM stream delivery, `61ms` shuffled vibe-locked skip.
+  - `scratch/verify_frozen_radio.py`: Verified live recommendations directly on compiled `Lightning Player.exe` (`v2.1.0.0`).

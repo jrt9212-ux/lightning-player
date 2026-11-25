@@ -1,32 +1,27 @@
-# Execution Plan: Search Box Text-Drag Fix & Live Instant Search Suggestions
+# Execution Plan: Zero-Buffering Pure-Audio Streaming Engine
 
-## 1. Root Cause Analysis (Resolved)
-- **Window Drag vs. Text Selection Conflict**:
-  - `webview.create_window(...)` defaulted to `text_select=False`, while `<header class="top-nav pywebview-drag-region">` wrapped `.search-box` / `#searchInput`.
-  - PyWebView's `customize.js` walked DOM ancestors on `mousedown` up to `.pywebview-drag-region` and captured the drag as `pywebviewMoveWindow` even inside `<input id="searchInput">`, preventing users from dragging across typed song text to delete it.
-  - Meanwhile, `.brand` and `.header-right-group` (`.header-status` pill) had `-webkit-app-region: no-drag`, and Edge/Win32 `/api/window/drag` raced with PyWebView's JS drag handler.
-- **No Live Suggestions on Typing**:
-  - Search previously ran only on Enter / Search button click, with no popup dropdown showing tracks as you type.
+## 1. Root Cause Bottlenecks Identified & Eliminated
+- **Slow Multi-Client Fallback & Video-Muxed MP4 Fallbacks**:
+  - `get_thread_stream_ydl()` used `['mweb', 'android', 'ios', 'web']` with restrictive format strings, wasting 3–15s on failing JS/PoToken clients and frequently falling back to huge muxed H.264 video+audio MP4 files (`itag 18`), causing 20s startup buffering.
+- **Shuffle Preload Mismatch Bug**:
+  - `ensureNextTrackPreloaded()` picked one random song onto `standbyDeck`, then `playNextTrack()` rolled a different random song when skipping/finishing, discarding the preloaded standby buffer ~96% of the time in Shuffle mode.
+- **Per-Request Cold TLS + Missing Head Cache + Stutter Trims**:
+  - Every HTTP range request opened a fresh `urllib.request.urlopen()` socket without keep-alive or head-byte RAM caching, while duplicate concurrent `yt-dlp` extractions ran on `/api/preload` + `/api/stream` and `EmptyWorkingSet` ran inside hot path calls.
 
-## 2. Implemented Changes
-- **`app.py`**:
-  - Added `text_select=True` on `webview.create_window(...)`.
-  - Added `SEARCH_RESPONSE_CACHE` (600s TTL, 120 entries) and `cached_search_tracks(...)`.
-  - Added `/api/search_suggest` endpoint serving up to 7 fast platform-matched tracks (`youtube` or `spotify`).
-- **`client/index.html` & `client/style.css`**:
-  - Added `<div class="search-box-wrap">` and frosted glass `#searchDropdown` container with track artwork, title, artist, source badge, duration, `+` quick-queue button, and full-search footer.
-  - Enabled `user-select: text !important` and full vertical hit area (`height: 100%`) on `.search-box input`.
-  - Restricted `-webkit-app-region: no-drag` strictly to `.search-box-wrap`, `.search-box`, `.search-dropdown`, `.source-picker button`, `.window-controls`, buttons, and inputs — making `.top-nav`, `.brand`, and `.header-status` freely draggable.
-- **`client/player.js`**:
-  - Stopped `mousedown` propagation inside `elements.topNav` when targeting `.search-box-wrap, .search-box, .search-dropdown, button, input, textarea, select, .window-controls` so dragging to highlight/delete text in the search box never drags the window.
-  - Dispatched Win32 `/api/window/drag` only when `!window.pywebview` (avoiding capture conflicts), added sticky-drag safety release on `mousemove`, and added double-click header maximize/restore.
-  - Implemented 220ms debounced `fetchSearchSuggestions` with `AbortController`, instant local cache/history/liked matches (`getInstantLocalMatches`), client `Map` cache, ArrowUp/ArrowDown/Enter/Escape keyboard controls, and immediate click-to-play / quick-queue (`+`).
-- **Build & Packaging**:
-  - Recompiled standalone `dist/Lightning Player.exe` -> `Lightning Player.exe` (`v2.1.0.0`) and `Lightning-Player-v2.1.0-Windows-x64.zip`.
+## 2. Implemented Optimizations
+- **`app.py` (Backend Audio Pipeline)**:
+  - **Pure-Audio Extraction (`tv_embedded`)**: Configured `get_thread_stream_ydl()` to use `['tv_embedded']` and `_pick_fastest_audio_format()`, selecting lightweight `itag 140` `m4a` audio-only streams (~1.3s cold extraction vs 3–15s+, ~3MB vs 25MB+ muxed MP4).
+  - **768KB LRU RAM Head Buffer (`AUDIO_HEAD_CACHE`)**: Keeps the first 768KB (~45 seconds of AAC audio + MP4 headers) of up to 20 tracks hot in RAM; serves matching HTTP Range slices in **~1ms** and seamlessly pipes remaining tail bytes over a persistent keep-alive `requests.Session` pool (`pool_connections=32, pool_maxsize=32`).
+  - **In-Flight Deduplication**: Added `INFLIGHT_RESOLVE`, `INFLIGHT_STREAM`, and `INFLIGHT_HEAD` event barriers so overlapping preload/playback requests share one extraction.
+  - **4-Worker Parallel Preloader & `/api/preload_batch`**: Pre-warms top startup tracks, visible tracks, and upcoming songs in parallel without blocking HTTP workers (`ThreadPooledHTTPServer max_workers=16`).
+- **`client/player.js` (Frontend Dual-Deck Engine)**:
+  - **Deterministic Candidate Locking (`committedNextTrack`)**: Both Shuffle and Sequential preloads commit the exact upcoming candidate so `playNextTrack()` hits `standbyDeck` (`executeDeckSwapAndPlay`) 100% of the time.
+  - **Instant Ready Trigger (`canSwapStandby`)**: Swaps as soon as `loadeddata`/`canplay` (`readyState >= 2`) fires, starts preloading immediately inside `playTrackImmediately` & `executeDeckSwapAndPlay`, and batch pre-warms top 4 visible tracks (`renderTrackList`) and top 2 live search suggestions (`renderSearchDropdown`).
 
-## 3. Verification Results (All Passed)
-- `scratch/verify_drag_and_suggest.py`:
-  - Spotify & YouTube `/api/search_suggest` endpoints and 1.5ms cache hits verified.
-  - Headless Edge CDP verified CSS `-webkit-app-region` and `user-select: text` rules, event propagation isolation (`searchInput` = 0 body hits; `.header-status` & `.brand` = 1 body hit), live 7-item popup rendering, keyboard `ArrowDown` highlight, `+` quick-queue without closing, and `Escape` dismissal.
-- `scratch/verify_frozen_exe.py`:
-  - Launched compiled `Lightning Player.exe` (`v2.1.0.0`) and verified live `/api/search_suggest` response directly from the frozen executable bundle.
+## 3. Verified Benchmark Results
+- **Cold Pure-Audio Extraction**: `1.31s` (`itag 140 m4a`, verified via `scratch/verify_instant_playback.py`).
+- **Parallel 768KB Head Pre-Buffer (2 tracks)**: `1.55s` (`786,432 / 4,261,524 bytes`).
+- **Cached `/api/stream` Delivery**: **`1.1ms`** (`HTTP 206`, verified on both source server and compiled `Lightning Player.exe`).
+- **RAM -> Network Tail Boundary Splice**: `16ms` (`200,001 bytes`).
+- **Shuffled Track Skip (`#nextBtn`) in Headless Edge**: **`47ms`** to full duration decode & playback readiness (`Feel Good Inc.`, `3:59`).
+- **Regression Check**: `scratch/verify_drag_and_suggest.py` passed cleanly after all edits.

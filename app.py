@@ -24,7 +24,9 @@ import webbrowser
 import gc
 import ctypes
 import concurrent.futures
-from collections import deque
+from collections import OrderedDict, deque
+import requests
+from requests.adapters import HTTPAdapter
 
 # Configure Microsoft Edge WebView2 for minimal RAM footprint (<150MB total)
 if "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS" not in os.environ:
@@ -1141,6 +1143,31 @@ SPOTIFY_META_CACHE = {}
 # Set of tracks that failed playback or were removed/geo-blocked so they are never offered again
 DEAD_TRACK_CACHE = set()
 
+# Stream HTTP headers & persistent connection pool (keeps TCP+TLS sockets warm to googlevideo.com)
+STREAM_HEADERS = {}
+STREAM_CACHE_LOCK = threading.Lock()
+RESOLVE_CACHE_LOCK = threading.Lock()
+
+STREAM_SESSION = requests.Session()
+STREAM_SESSION.headers.update({"User-Agent": "Mozilla/5.0"})
+_stream_adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
+STREAM_SESSION.mount("https://", _stream_adapter)
+STREAM_SESSION.mount("http://", _stream_adapter)
+
+# In-memory LRU head byte buffer (first 768KB of audio per track = ~45s instant playback)
+HEAD_CACHE_BYTES = 786432
+HEAD_CACHE_MAX_ITEMS = 20
+AUDIO_HEAD_CACHE = OrderedDict()
+AUDIO_HEAD_LOCK = threading.Lock()
+
+# In-flight deduplication events so parallel requests never extract the same track twice
+INFLIGHT_RESOLVE = {}
+INFLIGHT_RESOLVE_LOCK = threading.Lock()
+INFLIGHT_STREAM = {}
+INFLIGHT_STREAM_LOCK = threading.Lock()
+INFLIGHT_HEAD = {}
+INFLIGHT_HEAD_LOCK = threading.Lock()
+
 def get_cache_path(filename):
     base_dir = os.path.dirname(os.path.abspath(sys.argv[0] if sys.argv else "."))
     target = os.path.join(base_dir, filename)
@@ -1597,7 +1624,26 @@ def get_thread_search_ydl():
     return THREAD_LOCAL.search_ydl
 
 def get_thread_stream_ydl():
+    """Fast pure-audio extractor using tv_embedded client (no format rejection slowdowns)."""
     if not hasattr(THREAD_LOCAL, "stream_ydl") or THREAD_LOCAL.stream_ydl is None:
+        opts = {
+            'quiet': True,
+            'no_warnings': True,
+            'skip_download': True,
+            'ignoreerrors': True,
+            'noplaylist': True,
+            'extractor_args': {
+                'youtube': {
+                    'player_client': ['tv_embedded']
+                }
+            }
+        }
+        THREAD_LOCAL.stream_ydl = yt_dlp.YoutubeDL(opts)
+    return THREAD_LOCAL.stream_ydl
+
+def get_thread_fallback_ydl():
+    """Fallback extractor if tv_embedded is blocked for a specific track."""
+    if not hasattr(THREAD_LOCAL, "fallback_ydl") or THREAD_LOCAL.fallback_ydl is None:
         opts = {
             'format': 'ba[ext=m4a]/140/ba[ext=webm]/ba/b[height<=480]/18/best',
             'quiet': True,
@@ -1607,26 +1653,49 @@ def get_thread_stream_ydl():
             'noplaylist': True,
             'extractor_args': {
                 'youtube': {
-                    'player_client': ['mweb', 'android', 'ios', 'web']
+                    'player_client': ['android', 'web']
                 }
             }
         }
-        THREAD_LOCAL.stream_ydl = yt_dlp.YoutubeDL(opts)
-    return THREAD_LOCAL.stream_ydl
+        THREAD_LOCAL.fallback_ydl = yt_dlp.YoutubeDL(opts)
+    return THREAD_LOCAL.fallback_ydl
 
-PRELOAD_QUEUE = deque(maxlen=2)
+PRELOAD_QUEUE = deque(maxlen=12)
 PRELOAD_LOCK = threading.Lock()
 PRELOAD_EVENT = threading.Event()
+PRELOAD_PENDING_IDS = set()
+PRELOAD_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="PreloadWorker")
 
 def queue_preload(vid, title="", artist=""):
-    if not vid:
+    if not vid or vid in DEAD_TRACK_CACHE:
         return
+    with AUDIO_HEAD_LOCK:
+        if vid in AUDIO_HEAD_CACHE and time.time() < AUDIO_HEAD_CACHE[vid]["exp"]:
+            return
     with PRELOAD_LOCK:
+        if vid in PRELOAD_PENDING_IDS:
+            return
         for item in PRELOAD_QUEUE:
             if item[0] == vid:
                 return
         PRELOAD_QUEUE.append((vid, title, artist))
         PRELOAD_EVENT.set()
+
+def queue_preload_batch(items):
+    if not isinstance(items, list):
+        return
+    for tr in items[:6]:
+        if isinstance(tr, dict) and tr.get("id"):
+            queue_preload(tr["id"], tr.get("title", ""), tr.get("artist", ""))
+
+def _run_preload_job(vid, title, artist):
+    try:
+        warmup_stream_cache(vid, title, artist, fetch_head=True)
+    except Exception:
+        pass
+    finally:
+        with PRELOAD_LOCK:
+            PRELOAD_PENDING_IDS.discard(vid)
 
 def preload_worker_loop():
     while not SHUTDOWN_REQUESTED:
@@ -1638,13 +1707,13 @@ def preload_worker_loop():
                     PRELOAD_EVENT.clear()
                     break
                 item = PRELOAD_QUEUE.popleft()
+                if item and item[0] not in PRELOAD_PENDING_IDS:
+                    PRELOAD_PENDING_IDS.add(item[0])
+                else:
+                    item = None
             if item:
-                vid, title, artist = item
-                try:
-                    warmup_stream_cache(vid, title, artist)
-                except Exception:
-                    pass
-                time.sleep(0.05)
+                PRELOAD_EXECUTOR.submit(_run_preload_job, item[0], item[1], item[2])
+            time.sleep(0.01)
 
 def search_youtube(query, max_results=15):
     """Search YouTube catalog via thread-local yt-dlp instance for non-blocking concurrent access."""
@@ -1672,7 +1741,6 @@ def search_youtube(query, max_results=15):
                 "thumbnail": e.get("thumbnail") or f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg"
             })
         log(f"YouTube search for '{query}' found {len(tracks)} tracks")
-        trim_process_memory()
         return tracks if tracks else fallback_search(query)
     except Exception as e:
         log(f"YouTube search error for '{query}': {e}")
@@ -1772,94 +1840,241 @@ def cached_search_tracks(query, source="youtube", max_results=15):
     return results
 
 def resolve_spotify_to_yt(title, artist):
-    """Find the matching official audio stream on YouTube for a Spotify track using thread-local yt-dlp."""
+    """Find the matching official audio stream on YouTube for a Spotify track with in-flight deduplication."""
     cache_key = f"{title.lower()} - {artist.lower()}".strip()
-    if cache_key in RESOLVE_CACHE:
-        return RESOLVE_CACHE[cache_key]
+    with RESOLVE_CACHE_LOCK:
+        if cache_key in RESOLVE_CACHE:
+            return RESOLVE_CACHE[cache_key]
 
-    query = f"{title} {artist} official audio"
+    ev = None
+    is_owner = False
+    with INFLIGHT_RESOLVE_LOCK:
+        with RESOLVE_CACHE_LOCK:
+            if cache_key in RESOLVE_CACHE:
+                return RESOLVE_CACHE[cache_key]
+        if cache_key in INFLIGHT_RESOLVE:
+            ev = INFLIGHT_RESOLVE[cache_key]
+        else:
+            ev = threading.Event()
+            INFLIGHT_RESOLVE[cache_key] = ev
+            is_owner = True
+
+    if not is_owner:
+        ev.wait(timeout=10)
+        with RESOLVE_CACHE_LOCK:
+            return RESOLVE_CACHE.get(cache_key)
+
     try:
+        query = f"{title} {artist} official audio"
         ydl = get_thread_search_ydl()
         info = ydl.extract_info(f"ytsearch3:{query}", download=False)
-        entries = info.get("entries", [])
+        entries = info.get("entries", []) if info else []
         for e in entries:
             if e and e.get("id"):
                 vid_id = e.get("id")
-                RESOLVE_CACHE[cache_key] = vid_id
+                with RESOLVE_CACHE_LOCK:
+                    RESOLVE_CACHE[cache_key] = vid_id
                 save_resolve_cache()
                 log(f"Resolved Spotify track '{title}' -> YouTube ID {vid_id}")
                 return vid_id
     except Exception as e:
         log(f"Resolve error for '{title}': {e}")
+    finally:
+        with INFLIGHT_RESOLVE_LOCK:
+            INFLIGHT_RESOLVE.pop(cache_key, None)
+        ev.set()
     return None
+
+def _pick_fastest_audio_format(info):
+    if not info:
+        return None, {}
+    hdrs = dict(info.get("http_headers") or {})
+    formats = info.get("formats") or []
+    audio_only = [f for f in formats if f.get("acodec") != "none" and f.get("vcodec") == "none" and f.get("url")]
+    if audio_only:
+        m4a = [f for f in audio_only if f.get("ext") == "m4a"]
+        pool = m4a if m4a else audio_only
+        best = sorted(pool, key=lambda x: x.get("abr") or 0, reverse=True)[0]
+        if best.get("http_headers"):
+            hdrs.update(best["http_headers"])
+        return best["url"], hdrs
+    if info.get("url"):
+        return info["url"], hdrs
+    for f in reversed(formats):
+        if f.get("url") and f.get("acodec") != "none":
+            if f.get("http_headers"):
+                hdrs.update(f["http_headers"])
+            return f["url"], hdrs
+    return None, hdrs
 
 def get_audio_stream_url(video_id):
-    """Resolve direct playable audio stream URL using thread-local multi-client extraction instance with retry."""
+    """Resolve direct pure-audio stream URL with tv_embedded primary client & in-flight deduplication."""
     now = time.time()
-    if video_id in STREAM_CACHE:
-        url, exp = STREAM_CACHE[video_id]
-        if now < exp:
-            return url
+    with STREAM_CACHE_LOCK:
+        if video_id in STREAM_CACHE:
+            url, exp = STREAM_CACHE[video_id]
+            if now < exp:
+                return url
 
-    for attempt in range(2):
-        try:
-            ydl = get_thread_stream_ydl()
-            info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
-            stream_url = info.get("url") if info else None
-            # Fallback: scan formats array if info.get('url') is empty
-            if not stream_url and info and "formats" in info:
-                for f in reversed(info["formats"]):
-                    if f.get("acodec") != "none" and f.get("vcodec") == "none" and f.get("url"):
-                        stream_url = f["url"]
-                        break
-                if not stream_url:
-                    for f in reversed(info["formats"]):
-                        if f.get("url") and f.get("acodec") != "none":
-                            stream_url = f["url"]
-                            break
+    ev = None
+    is_owner = False
+    with INFLIGHT_STREAM_LOCK:
+        now = time.time()
+        with STREAM_CACHE_LOCK:
+            if video_id in STREAM_CACHE:
+                url, exp = STREAM_CACHE[video_id]
+                if now < exp:
+                    return url
+        if video_id in INFLIGHT_STREAM:
+            ev = INFLIGHT_STREAM[video_id]
+        else:
+            ev = threading.Event()
+            INFLIGHT_STREAM[video_id] = ev
+            is_owner = True
 
-            if stream_url:
-                STREAM_CACHE[video_id] = (stream_url, now + (3600 * 5))
-                save_stream_cache()
-                trim_process_memory()
-                return stream_url
-        except Exception as e:
-            log(f"Stream resolution failure for {video_id} (attempt {attempt+1}): {e}")
-            time.sleep(0.2)
+    if not is_owner:
+        ev.wait(timeout=12)
+        with STREAM_CACHE_LOCK:
+            entry = STREAM_CACHE.get(video_id)
+            return entry[0] if entry and time.time() < entry[1] else None
+
+    try:
+        watch_url = f"https://www.youtube.com/watch?v={video_id}"
+        for getter in (get_thread_stream_ydl, get_thread_fallback_ydl):
+            try:
+                ydl = getter()
+                info = ydl.extract_info(watch_url, download=False)
+                stream_url, hdrs = _pick_fastest_audio_format(info)
+                if stream_url:
+                    with STREAM_CACHE_LOCK:
+                        STREAM_CACHE[video_id] = (stream_url, time.time() + (3600 * 5))
+                        if hdrs:
+                            STREAM_HEADERS[video_id] = hdrs
+                    save_stream_cache()
+                    return stream_url
+            except Exception as e:
+                log(f"Stream resolution attempt error for {video_id}: {e}")
+    finally:
+        with INFLIGHT_STREAM_LOCK:
+            INFLIGHT_STREAM.pop(video_id, None)
+        ev.set()
     return None
 
-def warmup_stream_cache(vid, title="", artist=""):
-    """Asynchronously resolve direct stream URL and store in STREAM_CACHE before playback."""
-    try:
-        if vid in STREAM_CACHE:
-            _, exp = STREAM_CACHE[vid]
-            if time.time() < exp:
-                return
+def _store_audio_head(vid, raw_bytes, total_size, ctype):
+    if not raw_bytes or total_size <= 0:
+        return
+    with AUDIO_HEAD_LOCK:
+        AUDIO_HEAD_CACHE[vid] = {
+            "bytes": bytes(raw_bytes[:HEAD_CACHE_BYTES]),
+            "total": int(total_size),
+            "ctype": ctype or "audio/mp4",
+            "exp": time.time() + (3600 * 4)
+        }
+        AUDIO_HEAD_CACHE.move_to_end(vid)
+        while len(AUDIO_HEAD_CACHE) > HEAD_CACHE_MAX_ITEMS:
+            AUDIO_HEAD_CACHE.popitem(last=False)
 
+def _evict_track_stream_cache(vid):
+    with STREAM_CACHE_LOCK:
+        STREAM_CACHE.pop(vid, None)
+        STREAM_HEADERS.pop(vid, None)
+    with AUDIO_HEAD_LOCK:
+        AUDIO_HEAD_CACHE.pop(vid, None)
+
+def ensure_audio_head_cached(vid, stream_url):
+    """Pre-fetch the first 768KB of audio into RAM so playback starts in <5ms."""
+    with AUDIO_HEAD_LOCK:
+        entry = AUDIO_HEAD_CACHE.get(vid)
+        if entry and time.time() < entry["exp"]:
+            return entry
+
+    ev = None
+    is_owner = False
+    with INFLIGHT_HEAD_LOCK:
+        with AUDIO_HEAD_LOCK:
+            entry = AUDIO_HEAD_CACHE.get(vid)
+            if entry and time.time() < entry["exp"]:
+                return entry
+        if vid in INFLIGHT_HEAD:
+            ev = INFLIGHT_HEAD[vid]
+        else:
+            ev = threading.Event()
+            INFLIGHT_HEAD[vid] = ev
+            is_owner = True
+
+    if not is_owner:
+        ev.wait(timeout=8)
+        with AUDIO_HEAD_LOCK:
+            entry = AUDIO_HEAD_CACHE.get(vid)
+            return entry if entry and time.time() < entry["exp"] else None
+
+    try:
+        for attempt in range(2):
+            hdrs = dict(STREAM_HEADERS.get(vid) or {"User-Agent": "Mozilla/5.0"})
+            hdrs["Range"] = f"bytes=0-{HEAD_CACHE_BYTES - 1}"
+            r = STREAM_SESSION.get(stream_url, headers=hdrs, timeout=8)
+            if r.status_code in (403, 404, 410) and attempt == 0:
+                _evict_track_stream_cache(vid)
+                stream_url = get_audio_stream_url(vid)
+                if not stream_url:
+                    break
+                continue
+            if r.status_code in (200, 206) and r.content:
+                total_size = 0
+                cr = r.headers.get("Content-Range", "")
+                if "/" in cr:
+                    try:
+                        total_size = int(cr.split("/")[-1])
+                    except Exception:
+                        total_size = 0
+                if total_size <= 0 and r.status_code == 200:
+                    total_size = len(r.content)
+                ctype = r.headers.get("Content-Type", "audio/mp4")
+                _store_audio_head(vid, r.content, total_size, ctype)
+                with AUDIO_HEAD_LOCK:
+                    return AUDIO_HEAD_CACHE.get(vid)
+            break
+    except Exception as e:
+        log(f"Head pre-buffer error for {vid}: {e}")
+    finally:
+        with INFLIGHT_HEAD_LOCK:
+            INFLIGHT_HEAD.pop(vid, None)
+        ev.set()
+    return None
+
+def warmup_stream_cache(vid, title="", artist="", fetch_head=True):
+    """Asynchronously resolve stream URL & pre-fetch audio head bytes before playback."""
+    try:
         if vid.startswith("sp-") or (not vid.isalnum() and len(vid) != 11):
             resolved_id = resolve_spotify_to_yt(title, artist)
             if resolved_id:
                 vid = resolved_id
             else:
                 return
-        get_audio_stream_url(vid)
-        log(f"Pre-warmed audio stream cache for track {vid}")
+
+        stream_url = get_audio_stream_url(vid)
+        if stream_url and fetch_head:
+            ensure_audio_head_cached(vid, stream_url)
+        log(f"Pre-warmed stream + RAM head buffer for {vid}")
     except Exception as e:
         log(f"Stream pre-warm error for {vid}: {e}")
 
 def warmup_initial_catalog():
-    """Pre-warm top 1 track so initial playback is instant without memory bloat."""
+    """Pre-warm top tracks on boot so the very first click plays instantly."""
     try:
         lib = load_library_from_disk()
-        history = lib.get("history", [])
-        liked = lib.get("liked", [])
-        top = history[0] if history else (liked[0] if liked else (FEATURED_TRACKS[0] if FEATURED_TRACKS else None))
-        if top and top.get("id"):
-            warmup_stream_cache(top["id"], top.get("title", ""), top.get("artist", ""))
+        candidates = (lib.get("history", [])[:2] or []) + (lib.get("liked", [])[:2] or []) + (FEATURED_TRACK_IDS[:3] and FEATURED_TRACKS[:3] or [])
+        seen = set()
+        batch = []
+        for t in candidates:
+            if isinstance(t, dict) and t.get("id") and t["id"] not in seen:
+                seen.add(t["id"])
+                batch.append(t)
+                if len(batch) >= 3:
+                    break
+        queue_preload_batch(batch)
     except Exception as e:
         log(f"Initial warm error: {e}")
-    finally:
-        trim_process_memory()
 
 def fallback_search(query):
     q = query.lower()
@@ -1880,17 +2095,40 @@ class DualStreamHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Expires", "0")
         super().end_headers()
 
+    def _pipe_upstream_chunks(self, resp, record_head_vid=None, record_total=0, record_ctype="audio/mp4"):
+        first_chunk = True
+        head_acc = bytearray() if record_head_vid else None
+        for chunk in resp.iter_content(chunk_size=65536):
+            if not chunk:
+                continue
+            if head_acc is not None:
+                need = HEAD_CACHE_BYTES - len(head_acc)
+                if need > 0:
+                    head_acc.extend(chunk[:need])
+            try:
+                self.wfile.write(chunk)
+                if first_chunk:
+                    self.wfile.flush()
+                    first_chunk = False
+            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+                break
+            except Exception as ce:
+                if "10053" in str(ce) or "10054" in str(ce):
+                    break
+                raise
+        if head_acc is not None and len(head_acc) > 0 and record_total > 0:
+            _store_audio_head(record_head_vid, head_acc, record_total, record_ctype)
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         params = urllib.parse.parse_qs(parsed.query)
 
-        # 1. Audio Stream Proxy Endpoint (Range Header Support)
+        # 1. Audio Stream Proxy Endpoint (RAM Head-Buffer + Keep-Alive Range Streaming)
         if parsed.path == "/api/stream":
             vid = params.get("id", [""])[0]
             title = params.get("title", [""])[0]
             artist = params.get("artist", [""])[0]
 
-            # If track is from Spotify (starts with sp-) or metadata supplied, resolve to YouTube ID
             if vid.startswith("sp-") or (not vid.isalnum() and len(vid) != 11):
                 if (not title or not artist) and vid in SPOTIFY_META_CACHE:
                     cached_t, cached_a = SPOTIFY_META_CACHE[vid]
@@ -1910,30 +2148,102 @@ class DualStreamHandler(http.server.SimpleHTTPRequestHandler):
                     self.send_error(404, "Stream URL not found")
                     return
 
-                req_headers = {"User-Agent": "Mozilla/5.0"}
                 range_header = self.headers.get("Range")
+                req_start = 0
+                req_end = None
+                is_range_req = False
                 if range_header:
-                    req_headers["Range"] = range_header
+                    m = re.match(r"bytes=(\d+)-(\d*)", range_header.strip())
+                    if m:
+                        is_range_req = True
+                        req_start = int(m.group(1))
+                        req_end = int(m.group(2)) if m.group(2) else None
 
-                req = urllib.request.Request(stream_url, headers=req_headers)
-                try:
-                    upstream = urllib.request.urlopen(req, timeout=12)
-                except urllib.error.HTTPError as he:
-                    if he.code in (403, 404, 410):
-                        log(f"Stream token expired for {vid} (HTTP {he.code}). Evicting cache and refreshing...")
-                        STREAM_CACHE.pop(vid, None)
-                        stream_url = get_audio_stream_url(vid)
-                        if stream_url:
-                            req = urllib.request.Request(stream_url, headers=req_headers)
-                            upstream = urllib.request.urlopen(req, timeout=12)
+                # Fast Path: Serve cached head bytes immediately from RAM (< 1ms)
+                head_entry = None
+                with AUDIO_HEAD_LOCK:
+                    cached = AUDIO_HEAD_CACHE.get(vid)
+                    if cached and time.time() < cached["exp"]:
+                        AUDIO_HEAD_CACHE.move_to_end(vid)
+                        head_entry = cached
+
+                if head_entry and head_entry["total"] > 0:
+                    total_len = head_entry["total"]
+                    head_bytes = head_entry["bytes"]
+                    head_len = len(head_bytes)
+                    ctype = head_entry["ctype"]
+
+                    if is_range_req and req_start >= total_len:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{total_len}")
+                        self.end_headers()
+                        return
+
+                    if req_start < head_len:
+                        actual_end = min(req_end, total_len - 1) if req_end is not None else (total_len - 1)
+                        resp_len = actual_end - req_start + 1
+
+                        if is_range_req:
+                            self.send_response(206)
+                            self.send_header("Content-Range", f"bytes {req_start}-{actual_end}/{total_len}")
                         else:
+                            self.send_response(200)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Content-Length", str(resp_len))
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Access-Control-Allow-Origin", "*")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.end_headers()
+
+                        ram_slice_end = min(head_len, actual_end + 1)
+                        try:
+                            self.wfile.write(head_bytes[req_start:ram_slice_end])
+                            self.wfile.flush()
+                        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+                            return
+                        except Exception as ce:
+                            if "10053" in str(ce) or "10054" in str(ce):
+                                return
                             raise
-                    else:
-                        raise
+
+                        if actual_end + 1 > head_len:
+                            tail_range = f"bytes={head_len}-{actual_end}"
+                            for attempt in range(2):
+                                hdrs = dict(STREAM_HEADERS.get(vid) or {"User-Agent": "Mozilla/5.0"})
+                                hdrs["Range"] = tail_range
+                                upstream = STREAM_SESSION.get(stream_url, headers=hdrs, stream=True, timeout=12)
+                                if upstream.status_code in (403, 404, 410) and attempt == 0:
+                                    upstream.close()
+                                    _evict_track_stream_cache(vid)
+                                    stream_url = get_audio_stream_url(vid)
+                                    if not stream_url:
+                                        return
+                                    continue
+                                with upstream:
+                                    if upstream.status_code in (200, 206):
+                                        self._pipe_upstream_chunks(upstream)
+                                break
+                        return
+
+                # Direct Persistent Pool Stream (for un-cached tracks or mid-song seeks)
+                upstream = None
+                for attempt in range(2):
+                    hdrs = dict(STREAM_HEADERS.get(vid) or {"User-Agent": "Mozilla/5.0"})
+                    if range_header:
+                        hdrs["Range"] = range_header
+                    upstream = STREAM_SESSION.get(stream_url, headers=hdrs, stream=True, timeout=12)
+                    if upstream.status_code in (403, 404, 410) and attempt == 0:
+                        upstream.close()
+                        _evict_track_stream_cache(vid)
+                        stream_url = get_audio_stream_url(vid)
+                        if not stream_url:
+                            self.send_error(404, "Stream expired and could not refresh")
+                            return
+                        continue
+                    break
 
                 with upstream:
-                    status = upstream.status
-                    self.send_response(status)
+                    self.send_response(upstream.status_code)
                     for h in ["Content-Type", "Content-Range", "Content-Length", "Accept-Ranges"]:
                         val = upstream.headers.get(h)
                         if val:
@@ -1942,26 +2252,26 @@ class DualStreamHandler(http.server.SimpleHTTPRequestHandler):
                     self.send_header("Cache-Control", "no-cache")
                     self.end_headers()
 
-                    # Stream data in 64KB chunks directly into the browser audio engine
-                    first_chunk = True
-                    while True:
+                    total_size = 0
+                    cr = upstream.headers.get("Content-Range", "")
+                    if "/" in cr:
                         try:
-                            chunk = upstream.read(65536)
+                            total_size = int(cr.split("/")[-1])
                         except Exception:
-                            break
-                        if not chunk:
-                            break
+                            total_size = 0
+                    elif upstream.status_code == 200:
                         try:
-                            self.wfile.write(chunk)
-                            if first_chunk:
-                                self.wfile.flush()
-                                first_chunk = False
-                        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
-                            break
-                        except Exception as ce:
-                            if "10053" in str(ce) or "10054" in str(ce):
-                                break
-                            raise
+                            total_size = int(upstream.headers.get("Content-Length", 0))
+                        except Exception:
+                            total_size = 0
+                    ctype = upstream.headers.get("Content-Type", "audio/mp4")
+
+                    self._pipe_upstream_chunks(
+                        upstream,
+                        record_head_vid=(vid if req_start == 0 else None),
+                        record_total=total_size,
+                        record_ctype=ctype
+                    )
                 return
             except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
                 return
@@ -2153,8 +2463,7 @@ class DualStreamHandler(http.server.SimpleHTTPRequestHandler):
 
             recs = get_smart_recommendations(seed_id, seed_title, seed_artist, source=src, exclude_ids=exclude_ids)
             if recs:
-                top_r = recs[0]
-                queue_preload(top_r["id"], top_r.get("title", ""), top_r.get("artist", ""))
+                queue_preload_batch(recs[:3])
 
             body = json.dumps({"recommendations": recs}).encode("utf-8")
 
@@ -2223,6 +2532,24 @@ class DualStreamHandler(http.server.SimpleHTTPRequestHandler):
                 res = b'{"status":"recorded"}'
             except Exception as e:
                 log(f"Failed to record history POST: {e}")
+                res = b'{"status":"error"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(res)))
+            self.end_headers()
+            self.wfile.write(res)
+            return
+
+        if parsed.path == "/api/preload_batch":
+            try:
+                content_len = int(self.headers.get("Content-Length", 0))
+                post_body = self.rfile.read(content_len).decode("utf-8") if content_len > 0 else "{}"
+                data = json.loads(post_body)
+                queue_preload_batch(data.get("tracks", []))
+                res = b'{"status":"queued"}'
+            except Exception as e:
+                log(f"Failed preload_batch POST: {e}")
                 res = b'{"status":"error"}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -2310,7 +2637,7 @@ class ThreadPooledHTTPServer(http.server.HTTPServer):
     def __init__(self, server_address, RequestHandlerClass):
         super().__init__(server_address, RequestHandlerClass)
         self.executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=6,
+            max_workers=16,
             thread_name_prefix="HttpWorker"
         )
 

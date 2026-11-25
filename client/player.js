@@ -673,6 +673,9 @@
       container.appendChild(row);
     });
 
+    // Silently pre-warm top visible tracks so first click starts near-instantly
+    committedNextTrack = null;
+    preloadTracksBatch(tracks.slice(0, 4));
   }
 
   // Category Icon Resolver
@@ -1126,6 +1129,9 @@
     dropdown.appendChild(footer);
 
     dropdown.style.display = 'flex';
+    if (!isLoading && searchSuggestResults.length > 0) {
+      preloadTracksBatch(searchSuggestResults.slice(0, 2));
+    }
   }
 
   async function fetchSearchSuggestions(query) {
@@ -1228,8 +1234,39 @@
   }
 
   // Queue Operations
+  let committedNextTrack = null;
+  const preloadedBatchIds = new Set();
+
+  function preloadTracksBatch(tracks) {
+    if (!Array.isArray(tracks) || tracks.length === 0) return;
+    const toWarm = [];
+    for (const t of tracks) {
+      if (!t || !t.id || t.unplayable || deadTracksSet.has(t.id)) continue;
+      if (preloadedBatchIds.has(t.id)) continue;
+      preloadedBatchIds.add(t.id);
+      if (preloadedBatchIds.size > 100) {
+        const firstId = preloadedBatchIds.values().next().value;
+        preloadedBatchIds.delete(firstId);
+      }
+      toWarm.push({ id: t.id, title: t.title || '', artist: t.artist || '' });
+      if (toWarm.length >= 4) break;
+    }
+    if (toWarm.length === 0) return;
+    fetch('/api/preload_batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tracks: toWarm })
+    }).catch(() => {});
+  }
+
   function addToQueue(track) {
     state.queue.push(track);
+    if (state.queue.length === 1) {
+      committedNextTrack = null;
+      ensureNextTrackPreloaded();
+    } else {
+      preloadTracksBatch([track]);
+    }
     updateQueueUI();
   }
 
@@ -1243,6 +1280,7 @@
   function clearQueue() {
     state.queue = [];
     state.currentIndex = -1;
+    committedNextTrack = null;
     updateQueueUI();
   }
 
@@ -1305,81 +1343,79 @@
     return currentDeck;
   }
 
-  // Pre-buffer upcoming track audio bytes on standbyDeck in background while current song plays
-  function preloadNextTrack(track) {
-    if (!track || !track.id) return;
-    if (preloadedTrack && preloadedTrack.id === track.id && isStandbyReady) return;
-
-    preloadedTrack = track;
-    isStandbyReady = false;
-
-    standbyDeck.oncanplay = () => {
-      console.log(`[Preloader] Verified playable & ready on standby deck: ${track.title}`);
-      isStandbyReady = true;
-    };
-
-    standbyDeck.onerror = () => {
-      // Background preload was aborted or interrupted; reset standby readiness
-      isStandbyReady = false;
-      preloadedTrack = null;
-    };
-
-    // 1. Warm up backend cache so stream URL is ready in 0ms
-    fetch(`/api/preload?id=${encodeURIComponent(track.id)}&title=${encodeURIComponent(track.title || '')}&artist=${encodeURIComponent(track.artist || '')}`).catch(() => {});
-
-    // 2. Load into standby deck so browser pre-buffers audio chunks in memory
-    const streamUrl = `/api/stream?id=${encodeURIComponent(track.id)}&title=${encodeURIComponent(track.title || '')}&artist=${encodeURIComponent(track.artist || '')}`;
-    standbyDeck.src = streamUrl;
-    standbyDeck.preload = 'auto';
-    standbyDeck.volume = sliderToPerceptualVolume(state.volume);
-    standbyDeck.load();
-    console.log(`[Preloader] Pre-buffering candidate into standby deck: ${track.title}`);
+  function canSwapStandby(track) {
+    return !!(
+      track &&
+      preloadedTrack &&
+      preloadedTrack.id === track.id &&
+      (isStandbyReady || standbyDeck.readyState >= 2)
+    );
   }
 
-  // Determine what the upcoming song is and ensure it is preloaded
-  function ensureNextTrackPreloaded() {
-    if (preloadedTrack && isStandbyReady) return;
+  // Pick next track deterministically once so Shuffle and Sequential ALWAYS hit standby preload
+  function pickNextTrackCandidate() {
+    // 1. Clean stale dead tracks from front of manual queue
+    while (state.queue.length > 0 && (state.queue[0].unplayable || deadTracksSet.has(state.queue[0].id))) {
+      state.queue.shift();
+      updateQueueUI();
+    }
 
-    let upcoming = null;
-    // 1. Manual user queue
-    while (state.queue.length > 0) {
-      const cand = state.queue[0];
-      if (cand.unplayable || deadTracksSet.has(cand.id)) {
-        state.queue.shift();
-        updateQueueUI();
-      } else {
-        upcoming = cand;
-        break;
+    if (state.queue.length > 0) {
+      if (
+        committedNextTrack &&
+        !committedNextTrack.unplayable &&
+        !deadTracksSet.has(committedNextTrack.id) &&
+        state.queue.some(t => t.id === committedNextTrack.id)
+      ) {
+        return { source: 'queue', track: committedNextTrack };
+      }
+      const pool = state.queue.filter(t => !t.unplayable && !deadTracksSet.has(t.id));
+      if (pool.length > 0) {
+        const picked = state.isShuffling ? pool[Math.floor(Math.random() * pool.length)] : pool[0];
+        committedNextTrack = picked;
+        return { source: 'queue', track: picked };
       }
     }
 
-    // 2. Active List (Category, Playlist, Liked Songs, or Search Results)
-    if (!upcoming && state.currentList && state.currentList.length > 0) {
+    // 2. Active List (Discover category, Playlist, Liked Songs, or Search)
+    if (state.currentList && state.currentList.length > 0) {
+      const validFn = (t) =>
+        !t.unplayable &&
+        !deadTracksSet.has(t.id) &&
+        (!state.currentTrack || t.id !== state.currentTrack.id) &&
+        (state.playbackContext === 'playlist' || !t.source || t.source === state.activeSource);
+
       if (state.isShuffling) {
-        // In shuffle mode: pick random unplayed candidate matching active platform (or any platform in saved playlists)
-        const pool = state.currentList.filter(t => !t.unplayable && !deadTracksSet.has(t.id) && (!state.currentTrack || t.id !== state.currentTrack.id) && (state.playbackContext === 'playlist' || !t.source || t.source === state.activeSource));
+        if (
+          committedNextTrack &&
+          validFn(committedNextTrack) &&
+          state.currentList.some(t => t.id === committedNextTrack.id)
+        ) {
+          return { source: 'list', track: committedNextTrack };
+        }
+        const pool = state.currentList.filter(validFn);
         const unplayed = pool.filter(t => !recentPlayedIds.includes(t.id));
         const candidates = unplayed.length > 0 ? unplayed : pool;
         if (candidates.length > 0) {
-          upcoming = candidates[Math.floor(Math.random() * candidates.length)];
+          committedNextTrack = candidates[Math.floor(Math.random() * candidates.length)];
+          return { source: 'list', track: committedNextTrack };
         }
       } else {
-        // Sequential mode: find curIdx and advance
         const curIdx = state.currentList.findIndex(t => t.id === state.currentTrack?.id);
         if (curIdx !== -1) {
           for (let i = curIdx + 1; i < state.currentList.length; i++) {
             const cand = state.currentList[i];
-            if (!cand.unplayable && !deadTracksSet.has(cand.id) && (state.playbackContext === 'playlist' || !cand.source || cand.source === state.activeSource)) {
-              upcoming = cand;
-              break;
+            if (validFn(cand)) {
+              committedNextTrack = cand;
+              return { source: 'list', track: cand };
             }
           }
-          if (!upcoming && state.isLooping) {
+          if (state.isLooping) {
             for (let i = 0; i <= curIdx; i++) {
               const cand = state.currentList[i];
-              if (!cand.unplayable && !deadTracksSet.has(cand.id) && (state.playbackContext === 'playlist' || !cand.source || cand.source === state.activeSource)) {
-                upcoming = cand;
-                break;
+              if (validFn(cand)) {
+                committedNextTrack = cand;
+                return { source: 'list', track: cand };
               }
             }
           }
@@ -1388,25 +1424,89 @@
     }
 
     // 3. Smart Autoplay Queue (Strictly matching active platform)
-    if (!upcoming) {
-      const currentKey = state.currentTrack ? getSongTitleKey(state.currentTrack.title, state.currentTrack.artist) : '';
-      while (smartAutoplayQueue.length > 0) {
-        const cand = smartAutoplayQueue[0];
-        if (cand.unplayable || deadTracksSet.has(cand.id) || (cand.source && cand.source !== state.activeSource) || (currentKey && isDuplicateSongTitle(cand.title, cand.artist, [currentKey]))) {
-          smartAutoplayQueue.shift();
-        } else {
-          upcoming = cand;
-          break;
-        }
+    const currentKey = state.currentTrack ? getSongTitleKey(state.currentTrack.title, state.currentTrack.artist) : '';
+    while (smartAutoplayQueue.length > 0) {
+      const cand = smartAutoplayQueue[0];
+      if (cand.unplayable || deadTracksSet.has(cand.id) || (cand.source && cand.source !== state.activeSource) || (currentKey && isDuplicateSongTitle(cand.title, cand.artist, [currentKey]))) {
+        smartAutoplayQueue.shift();
+      } else {
+        committedNextTrack = cand;
+        return { source: 'smart', track: cand };
       }
     }
 
-    if (upcoming) {
-      preloadNextTrack(upcoming);
+    return null;
+  }
+
+  function preloadUpcomingLookahead(firstTrack) {
+    const lookahead = [];
+    const seen = new Set(firstTrack ? [firstTrack.id] : []);
+    if (state.currentTrack) seen.add(state.currentTrack.id);
+
+    const pushIfNew = (t) => {
+      if (!t || !t.id || seen.has(t.id) || t.unplayable || deadTracksSet.has(t.id)) return;
+      if (state.playbackContext !== 'playlist' && t.source && t.source !== state.activeSource) return;
+      seen.add(t.id);
+      lookahead.push(t);
+    };
+
+    state.queue.slice(0, 3).forEach(pushIfNew);
+    if (!state.isShuffling && state.currentList && state.currentList.length > 0) {
+      const curIdx = state.currentList.findIndex(t => t.id === state.currentTrack?.id);
+      if (curIdx !== -1) {
+        state.currentList.slice(curIdx + 1, curIdx + 4).forEach(pushIfNew);
+      }
+    }
+    smartAutoplayQueue.slice(0, 3).forEach(pushIfNew);
+    if (lookahead.length > 0) {
+      preloadTracksBatch(lookahead.slice(0, 3));
+    }
+  }
+
+  // Pre-buffer upcoming track audio bytes on standbyDeck in background while current song plays
+  function preloadNextTrack(track) {
+    if (!track || !track.id) return;
+    if (preloadedTrack && preloadedTrack.id === track.id && (isStandbyReady || standbyDeck.readyState >= 2)) return;
+
+    preloadedTrack = track;
+    isStandbyReady = false;
+
+    const markReady = () => {
+      if (preloadedTrack && preloadedTrack.id === track.id) {
+        isStandbyReady = true;
+      }
+    };
+
+    standbyDeck.onloadeddata = markReady;
+    standbyDeck.oncanplay = markReady;
+    standbyDeck.oncanplaythrough = markReady;
+
+    standbyDeck.onerror = () => {
+      if (preloadedTrack && preloadedTrack.id === track.id) {
+        isStandbyReady = false;
+        preloadedTrack = null;
+      }
+    };
+
+    // Load directly into standby deck; backend deduplication caches head bytes + URL for instant swap
+    const streamUrl = `/api/stream?id=${encodeURIComponent(track.id)}&title=${encodeURIComponent(track.title || '')}&artist=${encodeURIComponent(track.artist || '')}`;
+    standbyDeck.src = streamUrl;
+    standbyDeck.preload = 'auto';
+    standbyDeck.volume = sliderToPerceptualVolume(state.volume);
+    standbyDeck.load();
+    preloadUpcomingLookahead(track);
+  }
+
+  // Determine what the upcoming song is and ensure it is preloaded immediately
+  function ensureNextTrackPreloaded() {
+    const pick = pickNextTrackCandidate();
+    if (pick && pick.track) {
+      preloadNextTrack(pick.track);
     } else {
       replenishSmartQueue().then(() => {
-        if (!preloadedTrack && smartAutoplayQueue.length > 0) {
-          preloadNextTrack(smartAutoplayQueue[0]);
+        const retryPick = pickNextTrackCandidate();
+        if (retryPick && retryPick.track) {
+          preloadNextTrack(retryPick.track);
         }
       });
     }
@@ -1508,7 +1608,9 @@
   function executeDeckSwapAndPlay(track) {
     currentDeck.pause();
     currentDeck.src = '';
+    currentDeck.onloadeddata = null;
     currentDeck.oncanplay = null;
+    currentDeck.oncanplaythrough = null;
     currentDeck.onerror = null;
 
     // Instant swap: standby becomes active
@@ -1516,9 +1618,10 @@
     currentDeck = standbyDeck;
     standbyDeck = oldDeck;
 
-    // Clear standby ready flag & preloaded reference
+    // Clear standby ready flag & committed reference so the following song starts preloading immediately
     preloadedTrack = null;
     isStandbyReady = false;
+    committedNextTrack = null;
 
     if (state.currentTrack && state.currentTrack.id !== track.id && !isNavigatingHistory) {
       playbackHistoryStack.push(state.currentTrack);
@@ -1552,15 +1655,17 @@
     elements.engineBadge.textContent = 'Streaming';
     currentDeck.volume = sliderToPerceptualVolume(state.volume);
 
+    // Begin pre-buffering the next track synchronously right away
+    ensureNextTrackPreloaded();
+    replenishSmartQueue();
+
     // Play immediately without buffering pause (audio chunks already in memory!)
     currentDeck.play().then(() => {
       state.isPlaying = true;
       updatePlayPauseButton();
       elements.equalizerVisualizer.style.display = 'flex';
-      // Immediately start preloading the following song on the newly available standbyDeck!
       ensureNextTrackPreloaded();
     }).catch(err => {
-      // AbortError is triggered when another track is selected or user skips — do NOT cascade as error!
       if (err && (err.name === 'AbortError' || err.code === 20)) {
         return;
       }
@@ -1603,8 +1708,7 @@
     console.warn(`[Deck] Playback error on track: ${track.title} (${track.id})`);
     elements.pipelineStatus.textContent = 'Finding next playable song...';
 
-    // If preloadedTrack on standbyDeck is verified playable, swap immediately!
-    if (preloadedTrack && isStandbyReady && preloadedTrack.id !== track.id) {
+    if (preloadedTrack && canSwapStandby(preloadedTrack) && preloadedTrack.id !== track.id) {
       const next = preloadedTrack;
       executeDeckSwapAndPlay(next);
       return;
@@ -1667,7 +1771,7 @@
   // Autonomous Smart Autoplay Trigger (Instantaneous 0ms switch + non-stop playback)
   async function triggerSmartAutoplay() {
     // 1. Consume from preloaded smart buffer if ready and strictly matching active platform
-    if (preloadedTrack && isStandbyReady && !preloadedTrack.unplayable && !deadTracksSet.has(preloadedTrack.id) && (!preloadedTrack.source || preloadedTrack.source === state.activeSource)) {
+    if (preloadedTrack && canSwapStandby(preloadedTrack) && !preloadedTrack.unplayable && !deadTracksSet.has(preloadedTrack.id) && (!preloadedTrack.source || preloadedTrack.source === state.activeSource)) {
       const next = preloadedTrack;
       if (smartAutoplayQueue.length > 0 && smartAutoplayQueue[0].id === next.id) {
         smartAutoplayQueue.shift();
@@ -1728,13 +1832,14 @@
     consecutiveErrorCount = 0;
 
     // If the requested track was already preloaded on standbyDeck, execute instant deck swap!
-    if (preloadedTrack && preloadedTrack.id === track.id && isStandbyReady) {
+    if (canSwapStandby(track)) {
       executeDeckSwapAndPlay(track);
       return;
     }
 
     preloadedTrack = null;
     isStandbyReady = false;
+    committedNextTrack = null;
 
     if (state.currentTrack && state.currentTrack.id !== track.id && !isNavigatingHistory) {
       playbackHistoryStack.push(state.currentTrack);
@@ -1773,8 +1878,9 @@
     currentDeck.src = streamUrl;
     currentDeck.volume = sliderToPerceptualVolume(state.volume);
 
-    // Immediately trigger pre-buffering of the next track while current track buffers/plays
-    replenishSmartQueue().then(() => ensureNextTrackPreloaded());
+    // Immediately pre-buffer the committed next track synchronously while this track starts
+    ensureNextTrackPreloaded();
+    replenishSmartQueue();
 
     currentDeck.play().then(() => {
       state.isPlaying = true;
@@ -1785,7 +1891,6 @@
         elements.pipelineStatus.textContent = track.source === 'spotify' ? 'Spotify Direct' : 'YouTube Direct';
       }
       elements.equalizerVisualizer.style.display = 'flex';
-      // Preload next track as soon as playback commences!
       ensureNextTrackPreloaded();
     }).catch(err => {
       // AbortError is triggered when another track is selected or user skips — do NOT cascade as error!
@@ -1857,90 +1962,28 @@
   }
 
   function playNextTrack() {
-    const currentKey = state.currentTrack ? getSongTitleKey(state.currentTrack.title, state.currentTrack.artist) : '';
+    const pick = pickNextTrackCandidate();
+    if (pick && pick.track) {
+      const nextTrack = pick.track;
+      if (pick.source === 'queue') {
+        const qIdx = state.queue.findIndex(t => t.id === nextTrack.id);
+        if (qIdx !== -1) state.queue.splice(qIdx, 1);
+        updateQueueUI();
+      } else if (pick.source === 'smart') {
+        const sIdx = smartAutoplayQueue.findIndex(t => t.id === nextTrack.id);
+        if (sIdx !== -1) smartAutoplayQueue.splice(sIdx, 1);
+      }
 
-    // 1. If user manual queue has items, consume from manual queue
-    while (state.queue.length > 0) {
-      let nextTrack;
-      if (state.isShuffling) {
-        const idx = Math.floor(Math.random() * state.queue.length);
-        [nextTrack] = state.queue.splice(idx, 1);
+      committedNextTrack = null;
+      if (canSwapStandby(nextTrack)) {
+        executeDeckSwapAndPlay(nextTrack);
       } else {
-        nextTrack = state.queue.shift();
+        playTrackImmediately(nextTrack);
       }
-      updateQueueUI();
-      if (!nextTrack.unplayable && !deadTracksSet.has(nextTrack.id)) {
-        if (preloadedTrack && isStandbyReady && preloadedTrack.id === nextTrack.id) {
-          executeDeckSwapAndPlay(nextTrack);
-        } else {
-          playTrackImmediately(nextTrack);
-        }
-        return;
-      }
+      return;
     }
 
-    // 2. Play from Active List (Discover category, Playlist, Liked Songs, or Search)
-    if (state.currentList && state.currentList.length > 0) {
-      if (state.isShuffling) {
-        // True Shuffle Mode: pick a random unplayed track from the active list on current platform (or any platform if saved playlist)
-        const pool = state.currentList.filter(t => !t.unplayable && !deadTracksSet.has(t.id) && (!state.currentTrack || t.id !== state.currentTrack.id) && (state.playbackContext === 'playlist' || !t.source || t.source === state.activeSource));
-        const unplayed = pool.filter(t => !recentPlayedIds.includes(t.id));
-        const candidates = unplayed.length > 0 ? unplayed : pool;
-        if (candidates.length > 0) {
-          const next = candidates[Math.floor(Math.random() * candidates.length)];
-          if (preloadedTrack && isStandbyReady && preloadedTrack.id === next.id) {
-            executeDeckSwapAndPlay(next);
-          } else {
-            playTrackImmediately(next);
-          }
-          return;
-        }
-      } else {
-        // Sequential Mode: step to next index in active list
-        const curIdx = state.currentList.findIndex(t => t.id === state.currentTrack?.id);
-        if (curIdx !== -1) {
-          for (let i = curIdx + 1; i < state.currentList.length; i++) {
-            const cand = state.currentList[i];
-            if (!cand.unplayable && !deadTracksSet.has(cand.id) && (state.playbackContext === 'playlist' || !cand.source || cand.source === state.activeSource)) {
-              if (preloadedTrack && isStandbyReady && preloadedTrack.id === cand.id) {
-                executeDeckSwapAndPlay(cand);
-              } else {
-                playTrackImmediately(cand);
-              }
-              return;
-            }
-          }
-          // Loop list if looping is enabled
-          if (state.isLooping) {
-            for (let i = 0; i <= curIdx; i++) {
-              const cand = state.currentList[i];
-              if (!cand.unplayable && !deadTracksSet.has(cand.id) && (state.playbackContext === 'playlist' || !cand.source || cand.source === state.activeSource)) {
-                if (preloadedTrack && isStandbyReady && preloadedTrack.id === cand.id) {
-                  executeDeckSwapAndPlay(cand);
-                } else {
-                  playTrackImmediately(cand);
-                }
-                return;
-              }
-            }
-          }
-        }
-      }
-    }
-
-    // 3. Fallback: If preloadedTrack on standbyDeck is verified playable and matches active platform
-    if (preloadedTrack && isStandbyReady && !preloadedTrack.unplayable && !deadTracksSet.has(preloadedTrack.id) && (!preloadedTrack.source || preloadedTrack.source === state.activeSource)) {
-      if (!currentKey || !isDuplicateSongTitle(preloadedTrack.title, preloadedTrack.artist, [currentKey])) {
-        const next = preloadedTrack;
-        if (smartAutoplayQueue.length > 0 && smartAutoplayQueue[0].id === next.id) {
-          smartAutoplayQueue.shift();
-        }
-        executeDeckSwapAndPlay(next);
-        return;
-      }
-    }
-
-    // 4. Intelligent Autoplay: play similar/recommended track strictly on selected platform
+    // Fallback: Intelligent Autoplay
     triggerSmartAutoplay();
   }
 
@@ -2397,11 +2440,15 @@
     elements.shuffleBtn.addEventListener('click', () => {
       state.isShuffling = !state.isShuffling;
       elements.shuffleBtn.classList.toggle('active', state.isShuffling);
+      committedNextTrack = null;
+      ensureNextTrackPreloaded();
     });
 
     elements.loopBtn.addEventListener('click', () => {
       state.isLooping = !state.isLooping;
       elements.loopBtn.classList.toggle('active', state.isLooping);
+      committedNextTrack = null;
+      ensureNextTrackPreloaded();
     });
 
     // Scrubber

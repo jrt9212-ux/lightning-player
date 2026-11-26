@@ -1407,7 +1407,15 @@
     }
   }
 
-  // Render Horizontal Category & Discovery Mode Filter Pills
+  const DISCOVER_SVGS = {
+    hub: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>',
+    for_you: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.912 5.813a2 2 0 0 0 1.275 1.275L21 12l-5.813 1.912a2 2 0 0 0-1.275 1.275L12 21l-1.912-5.813a2 2 0 0 0-1.275-1.275L3 12l5.813-1.912a2 2 0 0 0 1.275-1.275L12 3z"/></svg>',
+    artists: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>',
+    albums: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/></svg>',
+    styles: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>'
+  };
+
+  // Render Glass Segmented Mode Dock + Minimal Genre Tab Strip
   function renderCategoryPills() {
     if (!elements.categoryPillBar) return;
     if (state.activeTab !== 'discover') {
@@ -1419,23 +1427,36 @@
 
     if (!state.discoverData || !state.discoverData.categories) return;
 
-    const addPill = (id, html, extraClass, onClick) => {
+    const segDock = document.createElement('div');
+    segDock.className = 'discover-seg-dock';
+
+    const genreStrip = document.createElement('div');
+    genreStrip.className = 'discover-genre-strip';
+
+    const addSegBtn = (id, html, onClick) => {
       const btn = document.createElement('button');
-      btn.className = `category-pill ${extraClass || ''} ${state.activeCategory === id ? 'active' : ''}`.trim();
+      btn.type = 'button';
+      btn.className = `category-pill mode-pill ${state.activeCategory === id ? 'active' : ''}`.trim();
       btn.dataset.catId = id;
       btn.innerHTML = html;
       btn.addEventListener('click', onClick);
-      elements.categoryPillBar.appendChild(btn);
+      segDock.appendChild(btn);
       return btn;
     };
 
-    let totalTracks = 0;
-    Object.values(state.discoverData.categories).forEach(c => {
-      totalTracks += (c.tracks ? c.tracks.length : 0);
-    });
+    const addGenreBtn = (id, label, onClick) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `category-pill genre-tab ${state.activeCategory === id ? 'active' : ''}`.trim();
+      btn.dataset.catId = id;
+      btn.innerHTML = `<span class="genre-tab-dot"></span><span>${escapeHtml(label)}</span>`;
+      btn.addEventListener('click', onClick);
+      genreStrip.appendChild(btn);
+      return btn;
+    };
 
-    // 1. Interactive Hub Mode Switcher Pills
-    addPill('all', `<span>🏠 Hub</span><span class="pill-badge">${totalTracks}</span>`, 'mode-pill', () => {
+    // 1. Primary Studio Navigation Modes
+    addSegBtn('all', `${DISCOVER_SVGS.hub}<span>Discover</span>`, () => {
       state.activeCategory = 'all';
       state.exploreView = null;
       exploreNavStack = [];
@@ -1445,7 +1466,7 @@
     });
 
     if (state.discoverData.for_you && state.discoverData.for_you.length > 0) {
-      addPill('for_you', `<span>✨ Made For You</span><span class="pill-badge">${state.discoverData.for_you.length}</span>`, 'mode-pill', () => {
+      addSegBtn('for_you', `${DISCOVER_SVGS.for_you}<span>For You</span>`, () => {
         state.activeCategory = 'for_you';
         state.exploreView = null;
         exploreNavStack = [];
@@ -1455,27 +1476,23 @@
       });
     }
 
-    addPill('explore_artists', `<span>🎤 Artists</span>`, 'mode-pill', () => {
+    addSegBtn('explore_artists', `${DISCOVER_SVGS.artists}<span>Artists</span>`, () => {
       openExploreDirectory('artists', 'all');
     });
 
-    addPill('explore_albums', `<span>💿 Albums</span>`, 'mode-pill', () => {
+    addSegBtn('explore_albums', `${DISCOVER_SVGS.albums}<span>Albums</span>`, () => {
       openExploreDirectory('albums', 'all');
     });
 
-    addPill('explore_styles', `<span>🎨 Styles</span>`, 'mode-pill', () => {
+    addSegBtn('explore_styles', `${DISCOVER_SVGS.styles}<span>Styles</span>`, () => {
       openExploreDirectory('styles', 'all');
     });
 
-    const divEl = document.createElement('span');
-    divEl.className = 'pill-divider';
-    elements.categoryPillBar.appendChild(divEl);
+    elements.categoryPillBar.appendChild(segDock);
 
-    // 2. Platform Genre Category Pills
+    // 2. Understated Inline Genre Underline Tabs (No Clipped Ovals / No Noisy Count Badges)
     Object.entries(state.discoverData.categories).forEach(([catId, catInfo]) => {
-      const icon = getCategoryIcon(catId);
-      const count = (catInfo.tracks && catInfo.tracks.length) || 0;
-      addPill(catId, `<span>${icon} ${catInfo.name}</span><span class="pill-badge">${count}</span>`, '', () => {
+      addGenreBtn(catId, catInfo.name, () => {
         state.activeCategory = catId;
         state.exploreView = null;
         exploreNavStack = [];
@@ -1484,6 +1501,11 @@
         renderDiscoverContent();
       });
     });
+
+    if (genreStrip.childElementCount > 0) {
+      elements.categoryPillBar.appendChild(genreStrip);
+    }
+    updateActivePillClass();
   }
 
   function updateActivePillClass() {
@@ -1547,18 +1569,18 @@
 
       heroBanner.innerHTML = `
         <div class="discover-hero-left">
-          <div class="hero-eyebrow">⚡ YOUR MUSIC DNA • ${sourceName.toUpperCase()}</div>
+          <div class="hero-eyebrow">${DISCOVER_SVGS.for_you}<span>YOUR MUSIC DNA • ${sourceName.toUpperCase()}</span></div>
           <h2 class="hero-title">${escapeHtml(heroHead)}</h2>
           <p class="hero-subtitle">${escapeHtml(state.discoverData.for_you_reason || 'Handpicked artists, albums & tracks matching your sound.')}</p>
           ${topArts.length > 0 ? `
             <div class="hero-taste-chips">
-              ${topArts.slice(0, 5).map(a => `<span class="taste-chip" data-artist="${escapeHtml(a)}">🎤 ${escapeHtml(a)}</span>`).join('')}
+              ${topArts.slice(0, 5).map(a => `<span class="taste-chip" data-artist="${escapeHtml(a)}">${escapeHtml(a)}</span>`).join('')}
             </div>
           ` : ''}
           <div class="hero-actions">
             <button type="button" class="pill-btn primary" id="heroPlayVibeBtn">▶ Play Vibe Mix</button>
             <button type="button" class="pill-btn secondary" id="heroRefreshMixBtn">↻ Refresh Mix</button>
-            <button type="button" class="pill-btn secondary" id="heroBrowseAlbumsBtn">💿 Browse Albums</button>
+            <button type="button" class="pill-btn secondary" id="heroBrowseAlbumsBtn">Browse Albums</button>
           </div>
         </div>
         <div class="hero-spotlight-card" id="heroSpotlightCard">
@@ -1594,8 +1616,8 @@
       if (state.discoverData.featured_artists && state.discoverData.featured_artists.length > 0) {
         elements.trackListContainer.appendChild(
           createCarouselShelf(
-            '🎤 Artists For Your Style',
-            'Click an artist for top songs, full discography & radio',
+            `<span class="nav-svg-icon">${DISCOVER_SVGS.artists}</span> Artists For Your Style`,
+            'Top songs, full discography & artist radio',
             state.discoverData.featured_artists,
             createArtistCard,
             'All Artists →',
@@ -1608,8 +1630,8 @@
       if (state.discoverData.featured_albums && state.discoverData.featured_albums.length > 0) {
         elements.trackListContainer.appendChild(
           createCarouselShelf(
-            '💿 Albums Matched To Your Taste',
-            'Click any release to inspect tracklist & play straight through',
+            `<span class="nav-svg-icon">${DISCOVER_SVGS.albums}</span> Albums Matched To Your Taste`,
+            'Full tracklists ready to stream',
             state.discoverData.featured_albums,
             createAlbumCard,
             'All Albums →',
@@ -1624,7 +1646,7 @@
         forYouHeader.className = 'discover-shelf-header';
         forYouHeader.innerHTML = `
           <div class="discover-shelf-title-wrap">
-            <h2 class="discover-shelf-title">✨ Recommended Songs For You</h2>
+            <h2 class="discover-shelf-title"><span class="nav-svg-icon">${DISCOVER_SVGS.for_you}</span> Recommended Songs For You</h2>
             <span class="discover-shelf-subtitle">${state.discoverData.for_you.length} tracks</span>
           </div>
           <div class="shelf-nav-controls">
@@ -1657,7 +1679,7 @@
         stHdr.className = 'discover-shelf-header';
         stHdr.innerHTML = `
           <div class="discover-shelf-title-wrap">
-            <h2 class="discover-shelf-title">🎨 Explore Music Styles</h2>
+            <h2 class="discover-shelf-title"><span class="nav-svg-icon">${DISCOVER_SVGS.styles}</span> Explore Music Styles</h2>
             <span class="discover-shelf-subtitle">Dive into a genre station with top artists, albums & hits</span>
           </div>
           <button type="button" class="shelf-see-all-btn" id="openStylesAllBtn">All Styles →</button>
@@ -3255,7 +3277,7 @@
         state.isPlaying = true;
         updatePlayPauseButton();
         elements.equalizerVisualizer.style.display = 'flex';
-        elements.pipelineStatus.textContent = 'Playing';
+        elements.pipelineStatus.textContent = (state.currentTrack && state.currentTrack.reason) ? `✨ ${state.currentTrack.reason}` : 'Playing';
       });
 
       deck.addEventListener('pause', () => {
@@ -3273,7 +3295,7 @@
 
       deck.addEventListener('playing', () => {
         if (deck !== currentDeck) return;
-        elements.pipelineStatus.textContent = 'Playing';
+        elements.pipelineStatus.textContent = (state.currentTrack && state.currentTrack.reason) ? `✨ ${state.currentTrack.reason}` : 'Playing';
       });
 
       deck.addEventListener('timeupdate', () => {

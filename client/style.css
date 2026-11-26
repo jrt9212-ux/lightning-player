@@ -2147,3 +2147,765 @@ input[type="range"]::-moz-range-thumb {
   transition: width 0.25s ease;
   box-shadow: 0 0 10px rgba(56, 189, 248, 0.8);
 }
+
+/* ==========================================================================
+   Discovery 2.0 — Navigable Hub, Breadcrumbs, Vibe Hero, Artists & Albums
+   ========================================================================== */
+.discover-breadcrumb-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 2px;
+  margin-bottom: -6px;
+}
+
+.breadcrumb-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: var(--radius-full);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--text-main);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.16s, border-color 0.16s, transform 0.16s;
+}
+
+.breadcrumb-back-btn:hover {
+  background: rgba(124, 58, 237, 0.22);
+  border-color: rgba(124, 58, 237, 0.55);
+  transform: translateX(-2px);
+}
+
+.breadcrumb-trail {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.breadcrumb-crumb {
+  cursor: pointer;
+  color: var(--text-muted);
+  transition: color 0.15s;
+}
+
+.breadcrumb-crumb:hover {
+  color: #38bdf8;
+  text-decoration: underline;
+}
+
+.breadcrumb-crumb.current {
+  color: var(--text-main);
+  font-weight: 600;
+  cursor: default;
+  text-decoration: none;
+}
+
+.breadcrumb-sep {
+  opacity: 0.45;
+}
+
+/* Mode & Divider Chips inside Pill Bar */
+.category-pill.mode-pill {
+  background: rgba(124, 58, 237, 0.1);
+  border: 1px solid rgba(124, 58, 237, 0.28);
+  color: #e2dcff;
+}
+
+.category-pill.mode-pill:hover {
+  background: rgba(124, 58, 237, 0.25);
+  border-color: rgba(167, 139, 250, 0.6);
+}
+
+.category-pill.mode-pill.active {
+  background: linear-gradient(135deg, rgba(124, 58, 237, 0.65), rgba(6, 182, 212, 0.45));
+  border-color: #a78bfa;
+  box-shadow: 0 0 18px rgba(124, 58, 237, 0.42);
+}
+
+.pill-divider {
+  width: 1px;
+  height: 22px;
+  background: rgba(255, 255, 255, 0.12);
+  flex-shrink: 0;
+  margin: 0 2px;
+}
+
+/* Discovery Hub Hero Spotlight Banner */
+.discover-hero-banner {
+  position: relative;
+  border-radius: var(--radius-lg);
+  padding: 24px 26px;
+  background:
+    radial-gradient(circle at 85% 20%, rgba(6, 182, 212, 0.24), transparent 55%),
+    radial-gradient(circle at 12% 90%, rgba(232, 121, 249, 0.2), transparent 50%),
+    linear-gradient(135deg, rgba(22, 22, 52, 0.92), rgba(14, 15, 34, 0.96));
+  border: 1px solid rgba(167, 139, 250, 0.28);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  display: grid;
+  grid-template-columns: 1.4fr 1fr;
+  gap: 24px;
+  align-items: center;
+  overflow: hidden;
+  animation: fadeIn 0.35s ease;
+}
+
+.discover-hero-left {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  z-index: 1;
+}
+
+.hero-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  align-self: flex-start;
+  padding: 4px 12px;
+  border-radius: var(--radius-full);
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #38bdf8;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.hero-title {
+  font-size: 1.55rem;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+  color: #fff;
+}
+
+.hero-subtitle {
+  font-size: 0.88rem;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.hero-taste-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 2px;
+}
+
+.taste-chip {
+  padding: 4px 11px;
+  border-radius: var(--radius-full);
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: #e2e8f0;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  cursor: pointer;
+  transition: all 0.18s;
+}
+
+.taste-chip:hover {
+  background: rgba(124, 58, 237, 0.32);
+  border-color: #a78bfa;
+  color: #fff;
+  transform: translateY(-1px);
+}
+
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.hero-spotlight-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  background: rgba(8, 10, 22, 0.58);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(18px);
+  cursor: pointer;
+  transition: transform 0.2s, border-color 0.2s, box-shadow 0.2s;
+  z-index: 1;
+}
+
+.hero-spotlight-card:hover {
+  transform: translateY(-3px);
+  border-color: rgba(56, 189, 248, 0.55);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45), 0 0 22px rgba(56, 189, 248, 0.2);
+}
+
+.hero-spotlight-cover {
+  width: 92px;
+  height: 92px;
+  border-radius: 10px;
+  object-fit: cover;
+  flex-shrink: 0;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
+}
+
+.hero-spotlight-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hero-spotlight-tag {
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #e879f9;
+}
+
+.hero-spotlight-title {
+  font-size: 1rem;
+  font-weight: 700;
+  color: #fff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hero-spotlight-sub {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hero-spotlight-cta {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: #38bdf8;
+  margin-top: 2px;
+}
+
+/* Shelf Section Headers & Controls */
+.discover-shelf-block {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.discover-shelf-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 2px 2px 2px;
+}
+
+.discover-shelf-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.discover-shelf-title {
+  font-size: 1.12rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: #fff;
+}
+
+.discover-shelf-subtitle {
+  font-size: 0.78rem;
+  color: var(--text-dim);
+}
+
+.shelf-nav-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.shelf-arrow-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-main);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all 0.16s;
+}
+
+.shelf-arrow-btn:hover {
+  background: rgba(124, 58, 237, 0.35);
+  border-color: rgba(167, 139, 250, 0.65);
+}
+
+.shelf-see-all-btn {
+  padding: 5px 12px;
+  border-radius: var(--radius-full);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: #38bdf8;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.16s;
+}
+
+.shelf-see-all-btn:hover {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+/* Horizontal Scroll Carousel Shelf */
+.discover-carousel {
+  display: flex;
+  gap: 14px;
+  overflow-x: auto;
+  padding: 4px 2px 10px 2px;
+  scroll-behavior: smooth;
+  scrollbar-width: none !important;
+}
+
+/* Grid Variant (Used inside Dedicated Artists/Albums/Search Views) */
+.discover-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: 16px;
+  padding: 4px 0 8px 0;
+}
+
+/* Artist Portrait Card */
+.artist-card {
+  width: 158px;
+  flex-shrink: 0;
+  padding: 14px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 9px;
+  cursor: pointer;
+  transition: all 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.discover-cards-grid .artist-card {
+  width: 100%;
+}
+
+.artist-card:hover {
+  background: rgba(124, 58, 237, 0.12);
+  border-color: rgba(167, 139, 250, 0.45);
+  transform: translateY(-4px);
+  box-shadow: 0 14px 30px rgba(0, 0, 0, 0.45), 0 0 22px rgba(124, 58, 237, 0.2);
+}
+
+.artist-avatar-wrap {
+  position: relative;
+  width: 104px;
+  height: 104px;
+  border-radius: 50%;
+  overflow: hidden;
+  border: 2px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.5);
+  transition: border-color 0.2s, transform 0.2s;
+}
+
+.artist-card:hover .artist-avatar-wrap {
+  border-color: #a78bfa;
+  transform: scale(1.03);
+}
+
+.artist-avatar-wrap img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.card-hover-play-btn {
+  position: absolute;
+  bottom: 6px;
+  right: 6px;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #7c3aed, #06b6d4);
+  color: #fff;
+  border: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transform: translateY(6px);
+  transition: opacity 0.18s, transform 0.18s;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.55);
+  cursor: pointer;
+}
+
+.artist-card:hover .card-hover-play-btn,
+.album-card:hover .card-hover-play-btn {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.card-hover-play-btn:hover {
+  transform: scale(1.1) !important;
+}
+
+.artist-card-name {
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--text-main);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  width: 100%;
+}
+
+.artist-card-meta {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #38bdf8;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* Album Card */
+.album-card {
+  width: 172px;
+  flex-shrink: 0;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  cursor: pointer;
+  transition: all 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.discover-cards-grid .album-card {
+  width: 100%;
+}
+
+.album-card:hover {
+  background: rgba(6, 182, 212, 0.1);
+  border-color: rgba(56, 189, 248, 0.45);
+  transform: translateY(-4px);
+  box-shadow: 0 14px 30px rgba(0, 0, 0, 0.48), 0 0 20px rgba(56, 189, 248, 0.16);
+}
+
+.album-cover-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  border-radius: 9px;
+  overflow: hidden;
+  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.55);
+}
+
+.album-cover-wrap img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: transform 0.25s;
+}
+
+.album-card:hover .album-cover-wrap img {
+  transform: scale(1.04);
+}
+
+.album-type-pill {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(8, 8, 16, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: 0.65rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: #f0f0ff;
+  backdrop-filter: blur(8px);
+}
+
+.album-card-title {
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--text-main);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.album-card-sub {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Music Styles Portal Grid */
+.styles-portal-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(225px, 1fr));
+  gap: 14px;
+}
+
+.style-portal-card {
+  position: relative;
+  padding: 18px 18px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  cursor: pointer;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: transform 0.22s, box-shadow 0.22s, border-color 0.22s;
+}
+
+.style-portal-card:hover {
+  transform: translateY(-4px);
+  border-color: rgba(255, 255, 255, 0.35);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.45);
+}
+
+.style-portal-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.style-portal-icon {
+  font-size: 1.55rem;
+}
+
+.style-portal-arrow {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.75);
+}
+
+.style-portal-name {
+  font-size: 1.05rem;
+  font-weight: 800;
+  color: #fff;
+  letter-spacing: -0.02em;
+}
+
+.style-portal-tagline {
+  font-size: 0.78rem;
+  color: rgba(240, 240, 255, 0.8);
+  line-height: 1.35;
+}
+
+.style-portal-artists {
+  font-size: 0.72rem;
+  color: rgba(255, 255, 255, 0.65);
+  margin-top: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Artist & Album Hero Drill-Down Header */
+.detail-hero-card {
+  position: relative;
+  padding: 26px;
+  border-radius: var(--radius-lg);
+  background: linear-gradient(135deg, rgba(24, 24, 52, 0.92), rgba(12, 12, 26, 0.96));
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  overflow: hidden;
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.5);
+  animation: fadeIn 0.25s ease;
+}
+
+.detail-hero-bg {
+  position: absolute;
+  inset: -20px;
+  background-size: cover;
+  background-position: center;
+  filter: blur(42px) brightness(0.32) saturate(150%);
+  z-index: 0;
+  pointer-events: none;
+}
+
+.detail-hero-art {
+  width: 156px;
+  height: 156px;
+  border-radius: 14px;
+  object-fit: cover;
+  flex-shrink: 0;
+  z-index: 1;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.65);
+  border: 2px solid rgba(255, 255, 255, 0.16);
+}
+
+.detail-hero-art.round {
+  border-radius: 50%;
+  border-color: rgba(167, 139, 250, 0.55);
+}
+
+.detail-hero-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  z-index: 1;
+}
+
+.detail-hero-kicker {
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: #38bdf8;
+}
+
+.detail-hero-title {
+  font-size: 1.85rem;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: #fff;
+  line-height: 1.1;
+}
+
+.detail-hero-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}
+
+.detail-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+/* Inline Explorer Search & Filter Bar (inside Artists / Albums tabs) */
+.explore-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.explore-filter-input {
+  flex: 1;
+  min-width: 220px;
+  padding: 9px 14px;
+  border-radius: var(--radius-full);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(8, 8, 18, 0.65);
+  color: #fff;
+  font-family: inherit;
+  font-size: 0.86rem;
+  outline: none;
+  user-select: text !important;
+  -webkit-user-select: text !important;
+}
+
+.explore-filter-input:focus {
+  border-color: #38bdf8;
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.18);
+}
+
+.discography-filter-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.discog-tab-btn {
+  padding: 5px 12px;
+  border-radius: var(--radius-full);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-muted);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.discog-tab-btn.active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: #38bdf8;
+  color: #fff;
+}
+
+/* Clickable Artist & Album Links on Track Rows and Player Bar */
+.clickable-artist {
+  cursor: pointer;
+  transition: color 0.15s;
+}
+
+.clickable-artist:hover {
+  color: #38bdf8 !important;
+  text-decoration: underline;
+}
+
+.track-album-pill {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 5px;
+  font-size: 0.7rem;
+  color: #c4b5fd;
+  background: rgba(124, 58, 237, 0.18);
+  border: 1px solid rgba(124, 58, 237, 0.3);
+  cursor: pointer;
+  max-width: 170px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+
+.track-album-pill:hover {
+  background: rgba(124, 58, 237, 0.35);
+  color: #fff;
+}
+
+.track-sub-line {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  margin-top: 2px;
+}

@@ -744,6 +744,9 @@ SIMILAR_ARTISTS_CACHE = {}
 YT_MIX_CACHE = {}
 DEEZER_ARTIST_CACHE = {}
 SPOTIFY_RADIO_POOL_CACHE = {}
+ARTIST_DETAIL_CACHE = {}
+ALBUM_DETAIL_CACHE = {}
+EXPLORE_CATALOG_CACHE = {}
 REC_CACHE_LOCK = threading.Lock()
 
 # Genre taxonomy and clustering for intelligent, genre-locked recommendations
@@ -1162,6 +1165,566 @@ def get_deezer_spotify_radio_pool(primary_seed, secondary_seeds=None, limit_rela
 
     return [dict(x) for x in pool_tracks], list(rel_names)
 
+STYLE_CURATIONS = [
+    {
+        "id": "hiphop_central",
+        "name": "Hip-Hop & Trap",
+        "family": "rap",
+        "tagline": "808s, heavy flows & late-night anthems",
+        "gradient": "linear-gradient(135deg, rgba(124, 58, 237, 0.45), rgba(232, 121, 249, 0.22))",
+        "accent": "#a855f7",
+        "icon": "💎",
+        "artists": ["Kendrick Lamar", "Future", "Travis Scott", "Drake", "J. Cole", "Metro Boomin", "Don Toliver", "21 Savage"]
+    },
+    {
+        "id": "rnb_soul",
+        "name": "Late Night R&B",
+        "family": "rnb",
+        "tagline": "Velvet vocals, alt-R&B & slow burns",
+        "gradient": "linear-gradient(135deg, rgba(236, 72, 153, 0.4), rgba(99, 102, 241, 0.25))",
+        "accent": "#f472b6",
+        "icon": "🔮",
+        "artists": ["SZA", "The Weeknd", "Frank Ocean", "Brent Faiyaz", "Jhené Aiko", "Summer Walker", "Daniel Caesar", "Miguel"]
+    },
+    {
+        "id": "pop_hits",
+        "name": "Pop Anthems",
+        "family": "pop",
+        "tagline": "Glossy hooks, chart staples & synth Pop",
+        "gradient": "linear-gradient(135deg, rgba(56, 189, 248, 0.42), rgba(124, 58, 237, 0.25))",
+        "accent": "#38bdf8",
+        "icon": "🌟",
+        "artists": ["Taylor Swift", "Ariana Grande", "Sabrina Carpenter", "Dua Lipa", "Billie Eilish", "Doja Cat", "Olivia Rodrigo", "Katy Perry"]
+    },
+    {
+        "id": "latin_fire",
+        "name": "Latin Heat",
+        "family": "latin",
+        "tagline": "Reggaeton, urbano & global rhythm",
+        "gradient": "linear-gradient(135deg, rgba(249, 115, 22, 0.42), rgba(239, 68, 68, 0.25))",
+        "accent": "#fb923c",
+        "icon": "🌴",
+        "artists": ["Bad Bunny", "Feid", "Karol G", "Rauw Alejandro", "J Balvin", "Myke Towers", "Peso Pluma", "ROSALÍA"]
+    },
+    {
+        "id": "rock_alt",
+        "name": "Rock & Alt",
+        "family": "rock",
+        "tagline": "Distorted riffs, Nu-Metal & Indie legends",
+        "gradient": "linear-gradient(135deg, rgba(239, 68, 68, 0.4), rgba(100, 116, 139, 0.28))",
+        "accent": "#f87171",
+        "icon": "🎸",
+        "artists": ["Linkin Park", "Deftones", "Arctic Monkeys", "Nirvana", "Tame Impala", "Radiohead", "Foo Fighters", "Bring Me The Horizon"]
+    },
+    {
+        "id": "edm_dance",
+        "name": "EDM & Dance",
+        "family": "edm",
+        "tagline": "Club euphoria, French house & festival drops",
+        "gradient": "linear-gradient(135deg, rgba(16, 185, 129, 0.42), rgba(6, 182, 212, 0.25))",
+        "accent": "#34d399",
+        "icon": "⚡",
+        "artists": ["Daft Punk", "Fred again..", "Calvin Harris", "Disclosure", "RÜFÜS DU SOL", "Skrillex", "Kaytranada", "ODESZA"]
+    },
+    {
+        "id": "chill_lofi",
+        "name": "Midnight Lo-Fi",
+        "family": "lofi",
+        "tagline": "Warm vinyl dust, study beats & ambient calm",
+        "gradient": "linear-gradient(135deg, rgba(99, 102, 241, 0.42), rgba(14, 165, 233, 0.22))",
+        "accent": "#818cf8",
+        "icon": "🌙",
+        "artists": ["Nujabes", "J Dilla", "Jinsang", "Lofi Girl", "Joji", "Tom Misch", "Knxwledge", "Ichika Nito"]
+    }
+]
+
+def _format_deezer_artist_card(art_obj, genre_hint=""):
+    if not isinstance(art_obj, dict) or not art_obj.get("id") or not art_obj.get("name"):
+        return None
+    pic = art_obj.get("picture_big") or art_obj.get("picture_medium") or art_obj.get("picture_xl") or art_obj.get("picture") or ""
+    nm = art_obj["name"].strip()
+    fam = genre_hint or ARTIST_TO_FAMILY.get(nm.lower(), "")
+    return {
+        "id": f"dz-art-{art_obj['id']}",
+        "deezer_id": art_obj["id"],
+        "name": nm,
+        "picture": pic,
+        "picture_small": art_obj.get("picture_medium") or pic,
+        "nb_fan": int(art_obj.get("nb_fan") or 0),
+        "genre": fam.upper() if fam and fam != "unknown" else "ARTIST",
+    }
+
+def _format_deezer_album_card(alb_obj, fallback_artist=""):
+    if not isinstance(alb_obj, dict) or not alb_obj.get("id") or not alb_obj.get("title"):
+        return None
+    art_obj = alb_obj.get("artist") or {}
+    art_name = (art_obj.get("name") or fallback_artist or "Unknown Artist").strip()
+    rel = (alb_obj.get("release_date") or "").strip()
+    year = rel.split("-")[0] if "-" in rel else rel[:4]
+    cover = alb_obj.get("cover_big") or alb_obj.get("cover_medium") or alb_obj.get("cover_xl") or alb_obj.get("cover") or ""
+    return {
+        "id": f"dz-alb-{alb_obj['id']}",
+        "deezer_id": alb_obj["id"],
+        "title": alb_obj["title"].strip(),
+        "artist": art_name,
+        "cover": cover,
+        "cover_small": alb_obj.get("cover_medium") or cover,
+        "release_date": rel,
+        "year": year,
+        "record_type": (alb_obj.get("record_type") or "album").lower(),
+        "nb_tracks": int(alb_obj.get("nb_tracks") or 0),
+    }
+
+def _fetch_artist_card_by_name(artist_name, genre_hint=""):
+    clean = (artist_name or "").strip()
+    if not clean or clean.lower() == "unknown artist":
+        return None
+    try:
+        r = STREAM_SESSION.get(
+            f"https://api.deezer.com/search/artist?q={urllib.parse.quote(clean)}&limit=3",
+            timeout=2.6
+        )
+        if r.status_code == 200:
+            items = r.json().get("data") or []
+            if items:
+                best = items[0]
+                key = clean.lower()
+                for it in items:
+                    if (it.get("name") or "").strip().lower() == key:
+                        best = it
+                        break
+                now = time.time()
+                with REC_CACHE_LOCK:
+                    DEEZER_ARTIST_CACHE.setdefault(key, (now, best.get("id"), best.get("name", clean)))
+                return _format_deezer_artist_card(best, genre_hint=genre_hint)
+    except Exception:
+        pass
+    return None
+
+def get_artist_spotlight(artist_name, source="youtube"):
+    """Fetch artist portrait, fan metrics, top tracks, studio albums/EPs, and related artists."""
+    init_genre_catalog()
+    clean = (artist_name or "").strip()
+    if not clean or clean.lower() == "unknown artist":
+        return {"artist": None, "top_tracks": [], "albums": [], "related_artists": []}
+
+    _, pri_artist, _ = parse_track_metadata("", clean)
+    query_name = pri_artist or clean
+    src = "spotify" if str(source).lower() == "spotify" else "youtube"
+    ckey = f"{src}:{query_name.lower()}"
+    now = time.time()
+
+    with REC_CACHE_LOCK:
+        cached = ARTIST_DETAIL_CACHE.get(ckey)
+        if cached and now - cached[0] < 3600:
+            res = dict(cached[1])
+            for tr in res.get("top_tracks", []):
+                SPOTIFY_META_CACHE[tr["id"]] = (tr["title"], tr["artist"])
+            return res
+
+    aid, official_name = get_deezer_artist_info(query_name)
+    if not aid:
+        return {"artist": {"name": query_name, "genre": "ARTIST", "picture": "", "nb_fan": 0}, "top_tracks": [], "albums": [], "related_artists": []}
+
+    art_profile = None
+    top_raw = []
+    albums_raw = []
+    rel_raw = []
+
+    def _f_profile():
+        r = STREAM_SESSION.get(f"https://api.deezer.com/artist/{aid}", timeout=2.8)
+        return r.json() if r.status_code == 200 else None
+
+    def _f_top():
+        r = STREAM_SESSION.get(f"https://api.deezer.com/artist/{aid}/top?limit=16", timeout=2.8)
+        return (r.json().get("data") or []) if r.status_code == 200 else []
+
+    def _f_albums():
+        r = STREAM_SESSION.get(f"https://api.deezer.com/artist/{aid}/albums?limit=30", timeout=3.0)
+        return (r.json().get("data") or []) if r.status_code == 200 else []
+
+    def _f_rel():
+        r = STREAM_SESSION.get(f"https://api.deezer.com/artist/{aid}/related?limit=10", timeout=2.8)
+        return (r.json().get("data") or []) if r.status_code == 200 else []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        f1 = ex.submit(_f_profile)
+        f2 = ex.submit(_f_top)
+        f3 = ex.submit(_f_albums)
+        f4 = ex.submit(_f_rel)
+        try:
+            art_profile = f1.result(timeout=3.2)
+        except Exception:
+            pass
+        try:
+            top_raw = f2.result(timeout=3.2) or []
+        except Exception:
+            pass
+        try:
+            albums_raw = f3.result(timeout=3.4) or []
+        except Exception:
+            pass
+        try:
+            rel_raw = f4.result(timeout=3.2) or []
+        except Exception:
+            pass
+
+    fam = ARTIST_TO_FAMILY.get((official_name or query_name).lower()) or detect_genre_family("", query_name)
+    artist_card = _format_deezer_artist_card(art_profile or {"id": aid, "name": official_name or query_name}, genre_hint=fam)
+
+    top_tracks = []
+    seen_titles = set()
+    for tr in top_raw:
+        fmt = _format_deezer_track(tr, sim_tier=0)
+        if not fmt:
+            continue
+        tkey = re.sub(r'[^a-z0-9]', '', fmt["title"].lower())
+        if tkey in seen_titles:
+            continue
+        seen_titles.add(tkey)
+        fmt["source"] = src
+        fmt.pop("_sim_tier", None)
+        fmt.pop("_dz_lead", None)
+        alb_obj = tr.get("album") or {}
+        if alb_obj.get("id") and alb_obj.get("title"):
+            fmt["album"] = alb_obj["title"].strip()
+            fmt["album_id"] = f"dz-alb-{alb_obj['id']}"
+        top_tracks.append(fmt)
+
+    albums_formatted = []
+    seen_alb_titles = set()
+    for a in albums_raw:
+        card = _format_deezer_album_card(a, fallback_artist=official_name or query_name)
+        if not card:
+            continue
+        akey = re.sub(r'\s*\((?:deluxe|explicit|clean|expanded|special).*?\)\s*', '', card["title"].lower()).strip()
+        if akey in seen_alb_titles:
+            continue
+        seen_alb_titles.add(akey)
+        albums_formatted.append(card)
+
+    # Sort full albums first by release_date desc, then EPs/singles by release_date desc
+    type_rank = {"album": 0, "ep": 1, "single": 2, "compile": 3}
+    albums_formatted.sort(key=lambda x: (type_rank.get(x["record_type"], 4), -(int(x["year"]) if x["year"].isdigit() else 0)))
+
+    related_cards = []
+    for ra in rel_raw[:8]:
+        rc = _format_deezer_artist_card(ra, genre_hint=fam)
+        if rc:
+            related_cards.append(rc)
+
+    payload = {
+        "artist": artist_card,
+        "genre": fam,
+        "top_tracks": top_tracks[:15],
+        "albums": albums_formatted[:20],
+        "related_artists": related_cards,
+    }
+    with REC_CACHE_LOCK:
+        if len(ARTIST_DETAIL_CACHE) > 80:
+            ARTIST_DETAIL_CACHE.clear()
+        ARTIST_DETAIL_CACHE[ckey] = (now, payload)
+    return payload
+
+def get_album_detail(album_id="", artist_hint="", title_hint="", source="youtube"):
+    """Fetch full album metadata and ordered playable tracklist for Spotify or YouTube playback."""
+    src = "spotify" if str(source).lower() == "spotify" else "youtube"
+    num_id = ""
+    raw_id = (album_id or "").strip()
+    if raw_id.startswith("dz-alb-"):
+        num_id = raw_id.replace("dz-alb-", "", 1)
+    elif raw_id.isdigit():
+        num_id = raw_id
+
+    if not num_id and (title_hint or artist_hint):
+        q_search = f"{artist_hint} {title_hint}".strip()
+        try:
+            rs = STREAM_SESSION.get(
+                f"https://api.deezer.com/search/album?q={urllib.parse.quote(q_search)}&limit=5",
+                timeout=2.8
+            )
+            if rs.status_code == 200:
+                cands = rs.json().get("data") or []
+                if cands:
+                    num_id = str(cands[0]["id"])
+        except Exception:
+            pass
+
+    if not num_id:
+        return {"album": None, "tracks": []}
+
+    ckey = f"{src}:{num_id}"
+    now = time.time()
+    with REC_CACHE_LOCK:
+        cached = ALBUM_DETAIL_CACHE.get(ckey)
+        if cached and now - cached[0] < 7200:
+            res = dict(cached[1])
+            for tr in res.get("tracks", []):
+                SPOTIFY_META_CACHE[tr["id"]] = (tr["title"], tr["artist"])
+            return res
+
+    try:
+        r = STREAM_SESSION.get(f"https://api.deezer.com/album/{num_id}", timeout=3.2)
+        if r.status_code != 200:
+            return {"album": None, "tracks": []}
+        data = r.json()
+        if not data or not data.get("id") or data.get("error"):
+            return {"album": None, "tracks": []}
+
+        album_card = _format_deezer_album_card(data)
+        genres_list = [g.get("name") for g in ((data.get("genres") or {}).get("data") or []) if g.get("name")]
+        if album_card:
+            album_card["genres"] = genres_list
+            album_card["label"] = data.get("label") or ""
+            album_card["nb_tracks"] = int(data.get("nb_tracks") or len((data.get("tracks") or {}).get("data") or []))
+
+        cover = album_card["cover"] if album_card else ""
+        alb_title = album_card["title"] if album_card else ""
+        raw_tracks = (data.get("tracks") or {}).get("data") or []
+        tracks = []
+        for idx, tr in enumerate(raw_tracks):
+            dz_id = tr.get("id")
+            t_title = (tr.get("title") or tr.get("title_short") or "").strip()
+            t_art = ((tr.get("artist") or {}).get("name") or (album_card["artist"] if album_card else "")).strip()
+            dur_s = int(tr.get("duration") or 0)
+            if not dz_id or not t_title:
+                continue
+            m, s_sec = divmod(max(0, dur_s), 60)
+            tid = f"sp-dz-{dz_id}"
+            SPOTIFY_META_CACHE[tid] = (t_title, t_art)
+            tracks.append({
+                "id": tid,
+                "source": src,
+                "title": t_title,
+                "artist": t_art,
+                "album": alb_title,
+                "album_id": f"dz-alb-{num_id}",
+                "track_number": int(tr.get("track_position") or (idx + 1)),
+                "duration": f"{m}:{s_sec:02d}" if dur_s > 0 else "Studio",
+                "thumbnail": cover,
+                "category": detect_genre_family("", t_art),
+            })
+
+        payload = {"album": album_card, "tracks": tracks}
+        with REC_CACHE_LOCK:
+            if len(ALBUM_DETAIL_CACHE) > 120:
+                ALBUM_DETAIL_CACHE.clear()
+            ALBUM_DETAIL_CACHE[ckey] = (now, payload)
+        return payload
+    except Exception as e:
+        log(f"Album detail fetch error for {num_id}: {e}")
+        return {"album": None, "tracks": []}
+
+def search_artists_and_albums(query, limit_artists=6, limit_albums=8):
+    """Fast concurrent Deezer artist & album search for Discovery and top Search enrichment."""
+    q = (query or "").strip()
+    if not q:
+        return [], []
+    ckey = f"search:{q.lower()}:{limit_artists}:{limit_albums}"
+    now = time.time()
+    with REC_CACHE_LOCK:
+        cached = EXPLORE_CATALOG_CACHE.get(ckey)
+        if cached and now - cached[0] < 900:
+            return list(cached[1][0]), list(cached[1][1])
+
+    artists_out = []
+    albums_out = []
+
+    def _s_art():
+        r = STREAM_SESSION.get(f"https://api.deezer.com/search/artist?q={urllib.parse.quote(q)}&limit={limit_artists}", timeout=2.2)
+        return (r.json().get("data") or []) if r.status_code == 200 else []
+
+    def _s_alb():
+        r = STREAM_SESSION.get(f"https://api.deezer.com/search/album?q={urllib.parse.quote(q)}&limit={limit_albums}", timeout=2.2)
+        return (r.json().get("data") or []) if r.status_code == 200 else []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        f_a = ex.submit(_s_art)
+        f_b = ex.submit(_s_alb)
+        try:
+            for a in (f_a.result(timeout=2.4) or []):
+                card = _format_deezer_artist_card(a)
+                if card:
+                    artists_out.append(card)
+        except Exception:
+            pass
+        try:
+            for b in (f_b.result(timeout=2.4) or []):
+                card = _format_deezer_album_card(b)
+                if card:
+                    albums_out.append(card)
+        except Exception:
+            pass
+
+    if artists_out or albums_out:
+        with REC_CACHE_LOCK:
+            if len(EXPLORE_CATALOG_CACHE) > 100:
+                EXPLORE_CATALOG_CACHE.clear()
+            EXPLORE_CATALOG_CACHE[ckey] = (now, (artists_out, albums_out))
+    return artists_out, albums_out
+
+def get_style_explore_bundle(genre_id="", taste_artists=None, limit_artists=8, limit_albums=10):
+    """Build featured artist cards & album shelves tailored to taste profile or a specific music style."""
+    init_genre_catalog()
+    seed_list = []
+    fam_hint = ""
+    if genre_id and genre_id not in ("all", "for_you"):
+        for sc in STYLE_CURATIONS:
+            if sc["id"] == genre_id or sc["family"] == genre_id:
+                seed_list = list(sc["artists"])
+                fam_hint = sc["family"]
+                break
+        if not seed_list and genre_id in FAMILY_TO_ARTISTS:
+            seed_list = list(FAMILY_TO_ARTISTS[genre_id])[:8]
+            fam_hint = genre_id
+    else:
+        for a in (taste_artists or []):
+            _, pri, _ = parse_track_metadata("", a)
+            if pri and pri.lower() != "unknown artist" and pri not in seed_list:
+                seed_list.append(pri)
+        # Supplement with high-affinity defaults across styles
+        for default_art in ["Kendrick Lamar", "SZA", "The Weeknd", "Future", "Taylor Swift", "Bad Bunny", "Don Toliver", "Ariana Grande"]:
+            if len(seed_list) >= limit_artists:
+                break
+            if all(s.lower() != default_art.lower() for s in seed_list):
+                seed_list.append(default_art)
+
+    seed_sig = ",".join(s.lower() for s in seed_list[:limit_artists])
+    ckey = f"bundle:{genre_id}:{seed_sig}"
+    now = time.time()
+    with REC_CACHE_LOCK:
+        cached = EXPLORE_CATALOG_CACHE.get(ckey)
+        if cached and now - cached[0] < 1800:
+            return list(cached[1][0]), list(cached[1][1])
+
+    artists_cards = []
+    albums_cards = []
+    seen_alb_ids = set()
+
+    def _load_artist_and_top_albums(name):
+        card = _fetch_artist_card_by_name(name, genre_hint=fam_hint)
+        albs = []
+        if card and card.get("deezer_id"):
+            try:
+                ra = STREAM_SESSION.get(
+                    f"https://api.deezer.com/artist/{card['deezer_id']}/albums?limit=5",
+                    timeout=2.4
+                )
+                if ra.status_code == 200:
+                    for item in (ra.json().get("data") or []):
+                        if (item.get("record_type") or "album").lower() in ("album", "ep"):
+                            ac = _format_deezer_album_card(item, fallback_artist=card["name"])
+                            if ac:
+                                albs.append(ac)
+                                if len(albs) >= 2:
+                                    break
+            except Exception:
+                pass
+        return card, albs
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        futs = [ex.submit(_load_artist_and_top_albums, a) for a in seed_list[:limit_artists]]
+        done, _ = concurrent.futures.wait(futs, timeout=2.8)
+        for f in futs:
+            if f in done:
+                try:
+                    c, albs = f.result()
+                    if c:
+                        artists_cards.append(c)
+                    for al in albs:
+                        if al["id"] not in seen_alb_ids:
+                            seen_alb_ids.add(al["id"])
+                            albums_cards.append(al)
+                except Exception:
+                    pass
+
+    albums_cards = albums_cards[:limit_albums]
+    if artists_cards or albums_cards:
+        with REC_CACHE_LOCK:
+            if len(EXPLORE_CATALOG_CACHE) > 100:
+                EXPLORE_CATALOG_CACHE.clear()
+            EXPLORE_CATALOG_CACHE[ckey] = (now, (artists_cards, albums_cards))
+    return artists_cards, albums_cards
+
+def get_style_tracks_for_source(genre_id="", source="youtube", artists_cards=None, limit=15):
+    """Return curated style tracks tagged with active playback source across both YouTube & Spotify."""
+    init_genre_catalog()
+    src = "spotify" if str(source).lower() == "spotify" else "youtube"
+    fam = genre_id
+    for sc in STYLE_CURATIONS:
+        if sc["id"] == genre_id or sc["family"] == genre_id:
+            fam = sc["family"]
+            break
+
+    tracks_out = []
+    seen_ids = set()
+
+    # 1. Include platform-native curated genre catalog tracks if present
+    native_tracks = list((FAMILY_TO_TRACKS.get(fam) or {}).get(src, []))
+    if native_tracks:
+        random.shuffle(native_tracks)
+        for nt in native_tracks[:limit]:
+            tid = nt.get("id")
+            if tid and tid not in seen_ids:
+                seen_ids.add(tid)
+                tcopy = dict(nt)
+                tcopy["source"] = src
+                tracks_out.append(tcopy)
+
+    # 2. If native platform didn't carry that genre's catalog (e.g. R&B/Pop on YouTube mode), pull top tracks from style artists
+    if len(tracks_out) < 10 and artists_cards:
+        top_buckets = []
+        def _f_art_top(card):
+            aid = card.get("deezer_id")
+            if not aid:
+                return []
+            try:
+                r = STREAM_SESSION.get(f"https://api.deezer.com/artist/{aid}/top?limit=4", timeout=2.4)
+                if r.status_code != 200:
+                    return []
+                out = []
+                for tr in (r.json().get("data") or []):
+                    fmt = _format_deezer_track(tr, sim_tier=0)
+                    if fmt:
+                        fmt["source"] = src
+                        fmt.pop("_sim_tier", None)
+                        fmt.pop("_dz_lead", None)
+                        alb_obj = tr.get("album") or {}
+                        if alb_obj.get("id") and alb_obj.get("title"):
+                            fmt["album"] = alb_obj["title"].strip()
+                            fmt["album_id"] = f"dz-alb-{alb_obj['id']}"
+                        out.append(fmt)
+                return out
+            except Exception:
+                return []
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+            futs = [ex.submit(_f_art_top, c) for c in artists_cards[:5]]
+            done, _ = concurrent.futures.wait(futs, timeout=2.8)
+            for f in futs:
+                if f in done:
+                    try:
+                        b = f.result()
+                        if b:
+                            top_buckets.append(b)
+                    except Exception:
+                        pass
+
+        # Interleave across artists round-robin so style station never feels repetitive
+        idx = 0
+        while len(tracks_out) < limit and any(idx < len(b) for b in top_buckets):
+            for b in top_buckets:
+                if idx < len(b):
+                    t = b[idx]
+                    if t["id"] not in seen_ids:
+                        seen_ids.add(t["id"])
+                        tracks_out.append(t)
+                        if len(tracks_out) >= limit:
+                            break
+            idx += 1
+
+    return tracks_out[:limit]
+
 def get_youtube_mix_radio(video_id, limit=20):
     """Extract YouTube's curated Up-Next / RD Mix radio graph for a seed video ID."""
     vid = (video_id or "").strip()
@@ -1282,7 +1845,7 @@ def _interleave_similar_tracks(candidates, primary_seed, max_items=20):
 
     return selected
 
-def _compute_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube", exclude_ids=None, exclude_titles=None, record_history=True):
+def _compute_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube", exclude_ids=None, exclude_titles=None, record_history=True, anchor_artist="", anchor_genre=""):
     if exclude_ids is None:
         exclude_ids = set()
     else:
@@ -1303,27 +1866,54 @@ def _compute_smart_recommendations(seed_id, seed_title, seed_artist, source="you
 
     clean_title, primary_seed, secondary_seeds = parse_track_metadata(seed_title, seed_artist)
     seed_family = detect_genre_family(seed_title, seed_artist)
-    log(f"Smart Radio seed: '{clean_title}' | Primary: '{primary_seed}' | Genre: '{seed_family}' | Source: {source}")
+
+    valid_families = ("rap", "pop", "rnb", "latin", "rock", "edm", "lofi", "country")
+    _, anchor_pri, _ = parse_track_metadata("", anchor_artist or "")
+    anchor_fam = (anchor_genre or "").strip().lower()
+    if anchor_fam not in valid_families and anchor_pri:
+        anchor_fam = ARTIST_TO_FAMILY.get(anchor_pri.lower(), "unknown")
+    if anchor_fam not in valid_families:
+        anchor_fam = "unknown"
+
+    # Prevent multi-hop random-walk drift: keep session anchored to chosen genre & seed style
+    anchor_drifted = False
+    if anchor_fam != "unknown":
+        if seed_family == "unknown" or seed_family != anchor_fam:
+            seed_family = anchor_fam
+            anchor_drifted = True
+
+    log(f"Smart Radio seed: '{clean_title}' | Primary: '{primary_seed}' | Genre: '{seed_family}' (Anchor: '{anchor_pri}'/{anchor_fam}) | Source: {source}")
 
     # Parallel similarity discovery:
     # - Spotify mode: curated Deezer Artist Radio + lead-matched Related Top tracks (cached 30m, avoids noisy iTunes text search)
-    # - YouTube mode: Deezer related artists + YouTube Mix RD radio + targeted official-audio queries
+    # - YouTube mode: Deezer related artists + YouTube Mix RD radio + anchor recovery + targeted official-audio queries
     is_sp_only = (source == "spotify")
     is_yt_only = (source == "youtube")
     is_mixed = not (is_sp_only or is_yt_only)
 
     deezer_similars = []
+    anchor_similars = []
     deezer_sp_pool = []
     mix_tracks = []
 
+    use_anchor_art = anchor_pri and (anchor_drifted or (anchor_pri.lower() != (primary_seed or "").lower()))
+
     if is_sp_only:
-        deezer_sp_pool, deezer_similars = get_deezer_spotify_radio_pool(
-            primary_seed, secondary_seeds=secondary_seeds, limit_related=6
-        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as sp_exec:
+            f_main = sp_exec.submit(get_deezer_spotify_radio_pool, primary_seed, secondary_seeds, 6)
+            f_anc = sp_exec.submit(get_deezer_spotify_radio_pool, anchor_pri, None, 4) if anchor_drifted and anchor_pri else None
+            deezer_sp_pool, deezer_similars = f_main.result(timeout=4.0)
+            if f_anc:
+                try:
+                    anc_pool, anchor_similars = f_anc.result(timeout=3.5)
+                    deezer_sp_pool = list(anc_pool) + list(deezer_sp_pool)
+                except Exception:
+                    anchor_similars = []
     else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as sim_exec:
-            f_dz = sim_exec.submit(get_deezer_spotify_radio_pool, primary_seed, secondary_seeds, 6) if is_mixed else sim_exec.submit(get_deezer_similar_artists, primary_seed, 7)
-            f_mix = sim_exec.submit(get_youtube_mix_radio, seed_id, 20) if (seed_id and len(seed_id) == 11 and not seed_id.startswith("sp-")) else None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as sim_exec:
+            f_dz = sim_exec.submit(get_deezer_spotify_radio_pool, primary_seed, secondary_seeds, 6) if is_mixed else sim_exec.submit(get_deezer_similar_artists, primary_seed, 8)
+            f_anc = sim_exec.submit(get_deezer_similar_artists, anchor_pri, 7) if use_anchor_art else None
+            f_mix = sim_exec.submit(get_youtube_mix_radio, seed_id, 22) if (seed_id and len(seed_id) == 11 and not seed_id.startswith("sp-")) else None
             try:
                 res_dz = f_dz.result(timeout=3.4)
                 if is_mixed and isinstance(res_dz, tuple):
@@ -1333,11 +1923,26 @@ def _compute_smart_recommendations(seed_id, seed_title, seed_artist, source="you
             except Exception:
                 deezer_similars = []
                 deezer_sp_pool = []
+            if f_anc:
+                try:
+                    anchor_similars = f_anc.result(timeout=3.0) or []
+                except Exception:
+                    anchor_similars = []
             if f_mix:
                 try:
                     mix_tracks = f_mix.result(timeout=3.2) or []
                 except Exception:
                     mix_tracks = []
+
+    # Vote-infer genre family from verified related artists when primary track uploader/artist wasn't indexed
+    if seed_family == "unknown":
+        votes = {}
+        for sa in (anchor_similars + deezer_similars):
+            fam_v = ARTIST_TO_FAMILY.get((sa or "").strip().lower())
+            if fam_v:
+                votes[fam_v] = votes.get(fam_v, 0) + 1
+        if votes:
+            seed_family = max(votes.items(), key=lambda kv: kv[1])[0]
 
     # Supplement with same-genre catalog artists & taste favorites matching the SAME genre family
     fam_artists = [
@@ -1356,14 +1961,19 @@ def _compute_smart_recommendations(seed_id, seed_title, seed_artist, source="you
 
     sim_artists_ordered = []
     seen_sim_low = {primary_seed.lower()}
-    for cand_a in (deezer_similars + secondary_seeds + fav_candidates[:3] + (random.sample(fam_artists, min(4, len(fam_artists))) if fam_artists else [])):
+    # If track drifted off session genre, pull session anchor artist + anchor similars back to front
+    base_sim_chain = (
+        ([anchor_pri] + anchor_similars + deezer_similars) if anchor_drifted
+        else (deezer_similars + ([anchor_pri] if anchor_pri else []) + anchor_similars[:3])
+    )
+    for cand_a in (base_sim_chain + secondary_seeds + fav_candidates[:3] + (random.sample(fam_artists, min(5, len(fam_artists))) if fam_artists else [])):
         c_low = (cand_a or "").strip().lower()
         if c_low and c_low not in seen_sim_low and c_low != "unknown artist":
             seen_sim_low.add(c_low)
             sim_artists_ordered.append(cand_a.strip())
 
-    # Cache verified related artists inside seed_family so compatibility accepts them cleanly
-    if seed_family != "unknown":
+    # Cache verified related artists inside seed_family ONLY if not already claimed cleanly in another home genre
+    if seed_family != "unknown" and not anchor_drifted:
         for sa in deezer_similars:
             if sa.lower() not in ARTIST_TO_FAMILY:
                 ARTIST_TO_FAMILY[sa.lower()] = seed_family
@@ -1379,8 +1989,10 @@ def _compute_smart_recommendations(seed_id, seed_title, seed_artist, source="you
     if (is_sp_only or is_mixed) and len(raw_sp) < 8:
         for sa in sim_artists_ordered[:4]:
             sp_queries.append((sa, 0))
-        if primary_seed and primary_seed.lower() != "unknown artist":
+        if primary_seed and primary_seed.lower() != "unknown artist" and not anchor_drifted:
             sp_queries.append((primary_seed, 1))
+        elif anchor_pri:
+            sp_queries.append((anchor_pri, 0))
         elif seed_family != "unknown":
             sp_queries.append((f"{seed_family} top hits", 1))
 
@@ -1388,14 +2000,17 @@ def _compute_smart_recommendations(seed_id, seed_title, seed_artist, source="you
         yt_need = 4 if len(mix_tracks) < 10 else 3
         for sa in sim_artists_ordered[:yt_need]:
             yt_queries.append((f"{sa} official audio", 0))
-        if len(mix_tracks) < 8 and primary_seed and primary_seed.lower() != "unknown artist":
+        if anchor_drifted and anchor_pri:
+            yt_queries.append((f"{anchor_pri} official audio", 0))
+        elif len(mix_tracks) < 8 and primary_seed and primary_seed.lower() != "unknown artist":
             yt_queries.append((f"{primary_seed} official audio", 1))
 
-    # Tag Mix Radio tracks cleanly (tier 0 if different artist, tier 1 if same seed artist)
-    for mt in mix_tracks:
-        _, mt_pri, _ = parse_track_metadata(mt.get("title", ""), mt.get("artist", ""))
-        mt["_sim_tier"] = 1 if (primary_seed and mt_pri.lower() == primary_seed.lower()) else 0
-        raw_yt.append(mt)
+    # Tag Mix Radio tracks cleanly (skip mix completely if seed artist drifted away from session genre!)
+    if not anchor_drifted:
+        for mt in mix_tracks:
+            _, mt_pri, _ = parse_track_metadata(mt.get("title", ""), mt.get("artist", ""))
+            mt["_sim_tier"] = 1 if (primary_seed and mt_pri.lower() == primary_seed.lower()) else 0
+            raw_yt.append(mt)
 
     def run_sp_tagged(q_tier):
         q, tier = q_tier
@@ -1467,39 +2082,54 @@ def _compute_smart_recommendations(seed_id, seed_title, seed_artist, source="you
         t_low = (c.get("title") or "").lower()
         if any(noise in t_low for noise in non_song_noise):
             return False
-        if c.get("_from_mix"):
-            return True
 
         _, c_primary, c_secs = parse_track_metadata(c.get("title", ""), c.get("artist", ""))
         c_pri_low = (c_primary or "").lower()
         c_raw_low = (c.get("artist") or "").lower()
 
+        fam = ARTIST_TO_FAMILY.get(c_pri_low) or ARTIST_TO_FAMILY.get(c_raw_low)
+        # Never allow an artist explicitly indexed in a conflicting genre (blocks late YouTube RD Mix drift!)
+        if fam and seed_family != "unknown" and fam != seed_family:
+            if not (c_pri_low in sim_lower_set or (anchor_pri and c_pri_low == anchor_pri.lower())):
+                return False
+
+        # Cross-genre safety guard applies to BOTH searches and YouTube Mix RD tracks
+        if seed_family == "rap":
+            banned = ("bad bunny", "feid", "karol g", "ozuna", "peso pluma", "rauw alejandro", "anuel aa", "j balvin", "maluma", "daddy yankee", "taylor swift", "harry styles", "dua lipa", "olivia rodrigo", "ed sheeran", "katy perry", "bts", "sabrina carpenter", "chappell roan", "morgan wallen", "luke combs", "linkin park", "nirvana", "metallica")
+            if any(b in c_raw_low or b in t_low for b in banned):
+                return False
+        elif seed_family == "pop":
+            banned = ("king von", "lil durk", "pooh shiesty", "nba youngboy", "fivio foreign", "peso pluma", "metallica", "slipknot")
+            if any(b in c_raw_low or b in t_low for b in banned):
+                return False
+        elif seed_family == "latin":
+            banned = ("king von", "lil baby", "polo g", "pop smoke", "morgan wallen", "taylor swift", "linkin park")
+            if any(b in c_raw_low or b in t_low for b in banned):
+                return False
+        elif seed_family == "rock":
+            banned = ("bad bunny", "king von", "lil baby", "sexyy red", "ice spice", "morgan wallen", "taylor swift")
+            if any(b in c_raw_low or b in t_low for b in banned):
+                return False
+        elif seed_family == "rnb":
+            banned = ("king von", "pooh shiesty", "peso pluma", "morgan wallen", "metallica", "slipknot")
+            if any(b in c_raw_low or b in t_low for b in banned):
+                return False
+
         if c_pri_low in sim_lower_set or any(sa in c_raw_low for sa in sim_lower_set if len(sa) >= 4):
+            return True
+
+        if c.get("_from_mix"):
             return True
 
         if seed_family == "unknown":
             return not strict
 
-        fam = ARTIST_TO_FAMILY.get(c_pri_low) or ARTIST_TO_FAMILY.get(c_raw_low)
         if fam:
             return fam == seed_family
 
         if strict:
             return False
 
-        # Cross-genre safety guard for unindexed candidates
-        if seed_family == "rap":
-            banned = ("bad bunny", "feid", "karol g", "ozuna", "peso pluma", "rauw alejandro", "anuel aa", "j balvin", "maluma", "daddy yankee", "taylor swift", "harry styles", "dua lipa", "olivia rodrigo", "ed sheeran", "katy perry", "bts", "sabrina carpenter", "chappell roan", "morgan wallen", "luke combs")
-            if any(b in c_raw_low or b in t_low for b in banned):
-                return False
-        elif seed_family == "pop":
-            banned = ("king von", "lil durk", "pooh shiesty", "nba youngboy", "fivio foreign", "peso pluma")
-            if any(b in c_raw_low or b in t_low for b in banned):
-                return False
-        elif seed_family == "latin":
-            banned = ("king von", "lil baby", "polo g", "pop smoke", "morgan wallen", "taylor swift")
-            if any(b in c_raw_low or b in t_low for b in banned):
-                return False
         return True
 
     def process_bucket(raw_list, strict_genre=False):
@@ -1538,13 +2168,30 @@ def _compute_smart_recommendations(seed_id, seed_title, seed_artist, source="you
             random.shuffle(bf)
             yt_pool.extend(process_bucket(bf, strict_genre=True))
 
-    # Strict genre-locked fallback from featured ONLY if still thin AND genre confirmed
-    if (is_sp_only or is_mixed) and len(sp_pool) < 6:
+    # Secondary Deezer-guided YouTube wave if long-session exclusions thinned out yt_pool
+    if (is_yt_only or is_mixed) and len(yt_pool) < 6 and len(sim_artists_ordered) > 3:
+        extra_yt = []
+        extra_queries = [(f"{sa} official audio", 0) for sa in sim_artists_ordered[4:7]]
+        if extra_queries:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex2:
+                f_ex = [ex2.submit(run_yt_tagged, qt) for qt in extra_queries]
+                done2, _ = concurrent.futures.wait(f_ex, timeout=3.0)
+                for f in f_ex:
+                    if f in done2:
+                        try:
+                            extra_yt.extend(f.result())
+                        except Exception:
+                            pass
+        if extra_yt:
+            yt_pool.extend(process_bucket(extra_yt))
+
+    # Strict genre-locked fallback from featured ONLY when genuinely sparse & genre-matched (never dump random genres)
+    if (is_sp_only or is_mixed) and len(sp_pool) < 4 and seed_family != "unknown":
         bf_sp = [dict(x, _sim_tier=2) for x in SPOTIFY_FEATURED]
-        sp_pool.extend(process_bucket(bf_sp, strict_genre=(seed_family != "unknown")))
-    if (is_yt_only or is_mixed) and len(yt_pool) < 6:
+        sp_pool.extend(process_bucket(bf_sp, strict_genre=True))
+    if (is_yt_only or is_mixed) and len(yt_pool) < 4 and seed_family != "unknown":
         bf_yt = [dict(x, _sim_tier=2) for x in YOUTUBE_FEATURED]
-        yt_pool.extend(process_bucket(bf_yt, strict_genre=(seed_family != "unknown")))
+        yt_pool.extend(process_bucket(bf_yt, strict_genre=True))
 
     sp_ordered = _interleave_similar_tracks(sp_pool, primary_seed, max_items=20) if sp_pool else []
     yt_ordered = _interleave_similar_tracks(yt_pool, primary_seed, max_items=20) if yt_pool else []
@@ -1606,18 +2253,18 @@ def _compute_smart_recommendations(seed_id, seed_title, seed_artist, source="you
     _record_rec_history(final_recs)
     return {"recommendations": final_recs, "similar_artists": sim_meta, "seed_genre": seed_family}
 
-def get_smart_recommendations_with_meta(seed_id, seed_title, seed_artist, source="youtube", exclude_ids=None, exclude_titles=None, record_history=True):
+def get_smart_recommendations_with_meta(seed_id, seed_title, seed_artist, source="youtube", exclude_ids=None, exclude_titles=None, record_history=True, anchor_artist="", anchor_genre=""):
     return _compute_smart_recommendations(
         seed_id, seed_title, seed_artist,
         source=source, exclude_ids=exclude_ids, exclude_titles=exclude_titles,
-        record_history=record_history
+        record_history=record_history, anchor_artist=anchor_artist, anchor_genre=anchor_genre
     )
 
-def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube", exclude_ids=None, exclude_titles=None, record_history=True):
+def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube", exclude_ids=None, exclude_titles=None, record_history=True, anchor_artist="", anchor_genre=""):
     return _compute_smart_recommendations(
         seed_id, seed_title, seed_artist,
         source=source, exclude_ids=exclude_ids, exclude_titles=exclude_titles,
-        record_history=record_history
+        record_history=record_history, anchor_artist=anchor_artist, anchor_genre=anchor_genre
     ).get("recommendations", [])
 
 def log(msg):
@@ -2785,9 +3432,10 @@ class DualStreamHandler(http.server.SimpleHTTPRequestHandler):
                     pass
                 return
 
-        # 2a. Discover endpoint with 5 categories (25 songs each) + dynamic personalized "For You"
+        # 2a. Discover endpoint with rich Artists, Albums, Styles, Categories & personalized "For You"
         if parsed.path == "/api/discover":
             src = params.get("source", ["youtube"])[0].lower()
+            refresh_mix = params.get("refresh", ["0"])[0] == "1"
             try:
                 catalog = load_categories_catalog()
                 platform_cats = catalog.get(src, {})
@@ -2797,27 +3445,42 @@ class DualStreamHandler(http.server.SimpleHTTPRequestHandler):
                 history = lib.get("history", [])
 
                 top_artists = sorted(taste.keys(), key=lambda a: taste[a], reverse=True)
-                seed_artist = top_artists[0] if top_artists else ""
+                seed_idx = random.randint(0, min(2, len(top_artists) - 1)) if (refresh_mix and len(top_artists) > 1) else 0
+                seed_artist = top_artists[seed_idx] if top_artists else ""
                 seed_title = history[0].get("title", "") if history else ""
 
                 if not seed_artist:
                     seed_artist = "The Weeknd" if src == "spotify" else "Travis Scott"
 
-                for_you_tracks = get_smart_recommendations(
-                    seed_id="",
-                    seed_title=seed_title,
-                    seed_artist=seed_artist,
-                    source=src,
-                    exclude_ids=[],
-                    record_history=False
-                )
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as dex:
+                    f_rec = dex.submit(
+                        get_smart_recommendations,
+                        "", seed_title, seed_artist, src, [], None, False
+                    )
+                    f_exp = dex.submit(get_style_explore_bundle, "all", top_artists, 8, 10)
+                    for_you_tracks = f_rec.result(timeout=4.2) or []
+                    featured_artists, featured_albums = f_exp.result(timeout=3.4)
 
-                reason_str = f"Based on your listening to {seed_artist}" if top_artists else f"Curated trending picks for you"
+                for t in for_you_tracks:
+                    t["source"] = src
+
+                seed_fam = detect_genre_family(seed_title, seed_artist)
+                reason_str = f"Tuned to {seed_artist}" + (f" & your {seed_fam.upper()} rotation" if seed_fam != "unknown" else "") if top_artists else "Curated discovery mix for your starter vibe"
+
                 body = json.dumps({
                     "source": src,
                     "for_you": for_you_tracks[:15],
                     "for_you_reason": reason_str,
                     "categories": platform_cats,
+                    "featured_artists": featured_artists,
+                    "featured_albums": featured_albums,
+                    "styles": STYLE_CURATIONS,
+                    "taste_summary": {
+                        "top_artists": top_artists[:6],
+                        "seed_artist": seed_artist,
+                        "primary_genre": seed_fam,
+                        "total_plays": len(history),
+                    },
                     "dead_tracks": list(DEAD_TRACK_CACHE)
                 }, ensure_ascii=False).encode("utf-8")
 
@@ -2837,6 +3500,10 @@ class DualStreamHandler(http.server.SimpleHTTPRequestHandler):
                     "for_you": [],
                     "for_you_reason": "Curated picks for you",
                     "categories": catalog.get(src, {}),
+                    "featured_artists": [],
+                    "featured_albums": [],
+                    "styles": STYLE_CURATIONS,
+                    "taste_summary": {"top_artists": [], "seed_artist": "", "primary_genre": "unknown", "total_plays": 0},
                     "dead_tracks": list(DEAD_TRACK_CACHE)
                 }, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
@@ -2847,6 +3514,67 @@ class DualStreamHandler(http.server.SimpleHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(fallback_body)
                 return
+
+        if parsed.path == "/api/artist_detail":
+            name = params.get("name", [""])[0].strip()
+            src = params.get("source", ["youtube"])[0].lower()
+            data = get_artist_spotlight(name, source=src)
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path == "/api/album":
+            alb_id = params.get("id", [""])[0].strip()
+            art_hint = params.get("artist", [""])[0].strip()
+            tit_hint = params.get("title", [""])[0].strip()
+            src = params.get("source", ["youtube"])[0].lower()
+            data = get_album_detail(album_id=alb_id, artist_hint=art_hint, title_hint=tit_hint, source=src)
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path == "/api/explore_catalog":
+            q = params.get("q", [""])[0].strip()
+            genre = params.get("genre", ["all"])[0].strip().lower()
+            src = params.get("source", ["youtube"])[0].lower()
+            style_tracks = []
+            if q:
+                arts, albs = search_artists_and_albums(q, limit_artists=8, limit_albums=12)
+            else:
+                lib = load_library_from_disk()
+                taste = lib.get("taste_profile", {}).get("artists", {})
+                top_a = sorted(taste.keys(), key=lambda a: taste[a], reverse=True)
+                arts, albs = get_style_explore_bundle(genre_id=genre, taste_artists=top_a, limit_artists=8, limit_albums=12)
+                if genre and genre != "all":
+                    style_tracks = get_style_tracks_for_source(genre_id=genre, source=src, artists_cards=arts, limit=15)
+            body = json.dumps({
+                "query": q,
+                "genre": genre,
+                "source": src,
+                "artists": arts,
+                "albums": albs,
+                "tracks": style_tracks
+            }, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
 
         # 2. Popular / Initial tracks
         if parsed.path == "/api/popular":
@@ -2895,26 +3623,42 @@ class DualStreamHandler(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(json.dumps({"status": "started" if ok else "ignored"}).encode("utf-8"))
             return
 
-        # 3. Search endpoint (Real YouTube vs Real Spotify Mode)
+        # 3. Search endpoint (Real YouTube vs Real Spotify Mode + Artists & Albums Enrichment on full search)
         if parsed.path in ("/api/search", "/api/search_suggest"):
             q = params.get("q", [""])[0].strip()
             source = params.get("source", ["youtube"])[0].lower()
-            default_limit = 7 if parsed.path == "/api/search_suggest" else 15
+            is_suggest = (parsed.path == "/api/search_suggest")
+            default_limit = 7 if is_suggest else 15
             try:
                 limit = max(1, min(25, int(params.get("limit", [str(default_limit)])[0])))
             except Exception:
                 limit = default_limit
 
+            artists_hits = []
+            albums_hits = []
             if not q:
                 results = FEATURED_TRACKS[:limit]
-            else:
+            elif is_suggest:
                 results = cached_search_tracks(q, source=source, max_results=limit)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as sx:
+                    f_tr = sx.submit(cached_search_tracks, q, source, limit)
+                    f_aa = sx.submit(search_artists_and_albums, q, 4, 6)
+                    results = f_tr.result(timeout=8.0) or []
+                    try:
+                        artists_hits, albums_hits = f_aa.result(timeout=2.2)
+                    except Exception:
+                        artists_hits, albums_hits = [], []
 
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
-            self.wfile.write(json.dumps({"tracks": results}).encode("utf-8"))
+            payload = {"tracks": results}
+            if not is_suggest:
+                payload["artists"] = artists_hits
+                payload["albums"] = albums_hits
+            self.wfile.write(json.dumps(payload).encode("utf-8"))
             return
 
         # 4. Resolve track endpoint
@@ -2957,6 +3701,8 @@ class DualStreamHandler(http.server.SimpleHTTPRequestHandler):
             seed_id = params.get("seed_id", [""])[0]
             seed_title = params.get("seed_title", [""])[0]
             seed_artist = params.get("seed_artist", [""])[0]
+            anchor_artist = params.get("anchor_artist", [""])[0]
+            anchor_genre = params.get("anchor_genre", [""])[0]
             src = params.get("source", ["youtube"])[0]
             raw_ex = params.get("exclude_ids", [""])[0]
             exclude_ids = [x.strip() for x in raw_ex.split(",") if x.strip()]
@@ -2965,7 +3711,8 @@ class DualStreamHandler(http.server.SimpleHTTPRequestHandler):
 
             rec_payload = get_smart_recommendations_with_meta(
                 seed_id, seed_title, seed_artist,
-                source=src, exclude_ids=exclude_ids, exclude_titles=exclude_titles
+                source=src, exclude_ids=exclude_ids, exclude_titles=exclude_titles,
+                anchor_artist=anchor_artist, anchor_genre=anchor_genre
             )
             recs = rec_payload.get("recommendations", [])
             if recs:

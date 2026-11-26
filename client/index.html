@@ -6,7 +6,7 @@
   <title>Lightning — Music Player</title>
   <link rel="icon" type="image/x-icon" href="favicon.ico">
   <link rel="shortcut icon" href="favicon.ico">
-  <link rel="stylesheet" href="style.css?v=1.2.0">
+  <link rel="stylesheet" href="style.css?v=1.3.0">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -161,6 +161,15 @@
             <button id="clearHistoryBtn" class="pill-btn secondary" style="display: none;">Clear History</button>
             <button id="clearQueueBtn" class="pill-btn secondary" style="display: none;">Clear Queue</button>
           </div>
+        </div>
+
+        <!-- Discovery Drill-Down Navigation Breadcrumb -->
+        <div class="discover-breadcrumb-bar" id="discoverBreadcrumbBar" style="display: none;">
+          <button type="button" class="breadcrumb-back-btn" id="discoverBackBtn">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+            <span>Back</span>
+          </button>
+          <div class="breadcrumb-trail" id="discoverBreadcrumbTrail"></div>
         </div>
 
         <!-- Discover Category Filter Bar -->
@@ -326,6 +335,6 @@
   </div>
 
   <!-- Application Core Script -->
-  <script src="player.js?v=1.2.0"></script>
+  <script src="player.js?v=1.3.0"></script>
 </body>
 </html>

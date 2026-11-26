@@ -1333,6 +1333,9 @@
   // ============================================================
   let smartAutoplayQueue = [];
   let smartQueueSeedArtist = '';
+  let currentSimilarArtists = new Set();
+  let currentSeedGenre = 'unknown';
+  let activeRecPromise = null;
   let smartFetchSeq = 0;
   let smartFetchAbortController = null;
   let isFetchingRecommendation = false;
@@ -1387,6 +1390,34 @@
     return raw;
   }
 
+  function getAllArtistTokens(track) {
+    if (!track) return [];
+    const tokens = new Set();
+    const pri = getPrimaryArtistKey(track);
+    if (pri) tokens.add(pri);
+    const addParts = (str) => {
+      if (!str) return;
+      const cleaned = str.replace(/\s*-\s*Topic$/i, '').replace(/VEVO$/i, '');
+      for (const part of cleaned.split(/\s*(?:feat\.?|ft\.?|featuring|&|,|\bx\b)\s+/i)) {
+        const norm = part.replace(/[\(\)\[\]]/g, '').trim().toLowerCase();
+        if (norm && norm.length >= 2 && norm !== 'unknown artist') {
+          tokens.add(norm);
+        }
+      }
+    };
+    addParts(track.artist);
+    const title = (track.title || '').trim();
+    const featMatch = title.match(/(?:\(|\[|\s)(?:feat\.?|ft\.?|featuring)\s+([^)\]]+)/i);
+    if (featMatch && featMatch[1]) {
+      addParts(featMatch[1]);
+    }
+    if (title.includes(' - ')) {
+      const prefix = title.split(' - ', 1)[0].trim();
+      if (prefix && prefix.length < 50) addParts(prefix);
+    }
+    return Array.from(tokens);
+  }
+
   function isDuplicateSongTitle(candTitle, candArtist, referenceKeys) {
     const key = getSongTitleKey(candTitle, candArtist);
     if (!key || key.length < 3) return false;
@@ -1409,7 +1440,7 @@
     if (state.playbackContext === 'search' || state.playbackContext === 'history' || state.isSearchActive) {
       return true;
     }
-    if (state.playbackContext === 'discover' && state.activeCategory === 'all') {
+    if (state.playbackContext === 'discover' && (state.activeCategory === 'all' || state.activeCategory === 'for_you')) {
       return true;
     }
     return false;
@@ -1434,18 +1465,41 @@
     const currentKey = state.currentTrack ? getSongTitleKey(state.currentTrack.title, state.currentTrack.artist) : '';
     const refKeys = new Set([...recentPlayedTitleKeys, ...(currentKey ? [currentKey] : [])]);
     const curArtistKey = getPrimaryArtistKey(state.currentTrack);
+    const curAllArtists = new Set(getAllArtistTokens(state.currentTrack));
+    const curCategory = state.currentTrack?.category || (state.activeCategory && state.activeCategory !== 'all' && state.activeCategory !== 'for_you' ? state.activeCategory : '');
 
     const notDup = pool.filter(t => !isDuplicateSongTitle(t.title, t.artist, refKeys));
     const freshPool = (notDup.length > 0 ? notDup : pool);
 
     const unplayed = freshPool.filter(t => !recentPlayedIds.includes(t.id));
     const step1 = unplayed.length > 0 ? unplayed : freshPool;
+    if (step1.length === 1) return step1[0];
 
-    // Prefer a different artist than the one currently playing to prevent back-to-back artist repetition
-    const diffArtist = curArtistKey ? step1.filter(t => getPrimaryArtistKey(t) !== curArtistKey) : step1;
-    const step2 = diffArtist.length > 0 ? diffArtist : step1;
+    // Weighted similarity scoring: prioritize related artists, collaborators, & same category while avoiding back-to-back repeats
+    const scored = step1.map(t => {
+      let score = Math.random() * 25;
+      const tPri = getPrimaryArtistKey(t);
+      const tTokens = getAllArtistTokens(t);
 
-    return step2[Math.floor(Math.random() * step2.length)];
+      if (curArtistKey && tPri === curArtistKey) {
+        score -= 300;
+      }
+      if ((tPri && currentSimilarArtists.has(tPri)) || tTokens.some(a => currentSimilarArtists.has(a))) {
+        score += 120;
+      }
+      if (curAllArtists.size > 0 && tTokens.some(a => curAllArtists.has(a) && a !== curArtistKey)) {
+        score += 70;
+      }
+      if (curCategory && t.category && t.category === curCategory) {
+        score += 45;
+      }
+      return { track: t, score };
+    });
+
+    scored.sort((a, b) => b.score - a.score);
+    const maxScore = scored[0].score;
+    const topCluster = scored.filter(s => s.score >= maxScore - 25);
+    return topCluster[Math.floor(Math.random() * topCluster.length)].track;
   }
 
   // Pick next track deterministically once so Shuffle and Sequential ALWAYS hit standby preload
@@ -1675,9 +1729,13 @@
   }
 
   // Continuously replenish smart autoplay queue in the background (similar genre & vibe)
-  async function replenishSmartQueue(force = false) {
-    if (isFetchingRecommendation && !force) return;
-    if (!force && smartAutoplayQueue.length >= 6) return;
+  function replenishSmartQueue(force = false) {
+    if (isFetchingRecommendation && !force) {
+      return activeRecPromise || Promise.resolve();
+    }
+    if (!force && smartAutoplayQueue.length >= 6) {
+      return Promise.resolve();
+    }
 
     if (force && smartFetchAbortController) {
       try { smartFetchAbortController.abort(); } catch (_) {}
@@ -1688,65 +1746,79 @@
     smartFetchAbortController = new AbortController();
     isFetchingRecommendation = true;
 
-    try {
-      const cur = state.currentTrack;
-      if (cur) smartQueueSeedArtist = getPrimaryArtistKey(cur);
+    const run = (async () => {
+      try {
+        const cur = state.currentTrack;
+        if (cur) smartQueueSeedArtist = getPrimaryArtistKey(cur);
 
-      const exclude = Array.from(new Set([
-        ...recentPlayedIds,
-        ...(cur ? [cur.id] : []),
-        ...smartAutoplayQueue.map(t => t.id)
-      ])).slice(0, 50).join(',');
+        const exclude = Array.from(new Set([
+          ...recentPlayedIds,
+          ...(cur ? [cur.id] : []),
+          ...smartAutoplayQueue.map(t => t.id)
+        ])).slice(0, 50).join(',');
 
-      const excludeTitles = Array.from(recentPlayedTitleKeys).slice(-25).join(',');
+        const excludeTitles = Array.from(recentPlayedTitleKeys).slice(-25).join(',');
 
-      const params = new URLSearchParams({
-        seed_id: cur ? cur.id : '',
-        seed_title: cur ? cur.title : '',
-        seed_artist: cur ? cur.artist : '',
-        source: state.activeSource || (cur ? cur.source : 'youtube'),
-        exclude_ids: exclude,
-        exclude_titles: excludeTitles
-      });
+        const params = new URLSearchParams({
+          seed_id: cur ? cur.id : '',
+          seed_title: cur ? cur.title : '',
+          seed_artist: cur ? cur.artist : '',
+          source: state.activeSource || (cur ? cur.source : 'youtube'),
+          exclude_ids: exclude,
+          exclude_titles: excludeTitles
+        });
 
-      const res = await fetch(`/api/recommendations?${params.toString()}`, {
-        signal: smartFetchAbortController.signal
-      });
-      if (mySeq !== smartFetchSeq) return;
-      if (res.ok) {
-        const data = await res.json();
+        const res = await fetch(`/api/recommendations?${params.toString()}`, {
+          signal: smartFetchAbortController.signal
+        });
         if (mySeq !== smartFetchSeq) return;
-        const recs = data.recommendations || [];
-        if (recs.length > 0) {
-          const existingIds = new Set(smartAutoplayQueue.map(t => t.id));
-          const currentKey = state.currentTrack ? getSongTitleKey(state.currentTrack.title, state.currentTrack.artist) : '';
-          const activeKeys = new Set([...recentPlayedTitleKeys, ...(currentKey ? [currentKey] : [])]);
-
-          for (const r of recs) {
-            if (existingIds.has(r.id) || recentPlayedIds.includes(r.id)) continue;
-            if (isDuplicateSongTitle(r.title, r.artist, activeKeys)) {
-              console.log(`[SmartQueue] Filtered duplicate upload of song: ${r.title}`);
-              continue;
-            }
-            existingIds.add(r.id);
-            const rKey = getSongTitleKey(r.title, r.artist);
-            if (rKey) activeKeys.add(rKey);
-            smartAutoplayQueue.push(r);
+        if (res.ok) {
+          const data = await res.json();
+          if (mySeq !== smartFetchSeq) return;
+          if (Array.isArray(data.similar_artists)) {
+            currentSimilarArtists = new Set(
+              data.similar_artists.map(s => String(s || '').trim().toLowerCase()).filter(Boolean)
+            );
           }
-          // As soon as matched candidates arrive, preload onto standbyDeck
-          committedNextTrack = null;
-          ensureNextTrackPreloaded();
+          if (data.seed_genre) {
+            currentSeedGenre = data.seed_genre;
+          }
+          const recs = data.recommendations || [];
+          if (recs.length > 0) {
+            const existingIds = new Set(smartAutoplayQueue.map(t => t.id));
+            const currentKey = state.currentTrack ? getSongTitleKey(state.currentTrack.title, state.currentTrack.artist) : '';
+            const activeKeys = new Set([...recentPlayedTitleKeys, ...(currentKey ? [currentKey] : [])]);
+
+            for (const r of recs) {
+              if (existingIds.has(r.id) || recentPlayedIds.includes(r.id)) continue;
+              if (isDuplicateSongTitle(r.title, r.artist, activeKeys)) {
+                console.log(`[SmartQueue] Filtered duplicate upload of song: ${r.title}`);
+                continue;
+              }
+              existingIds.add(r.id);
+              const rKey = getSongTitleKey(r.title, r.artist);
+              if (rKey) activeKeys.add(rKey);
+              smartAutoplayQueue.push(r);
+            }
+            // As soon as matched candidates arrive, preload onto standbyDeck
+            committedNextTrack = null;
+            ensureNextTrackPreloaded();
+          }
+        }
+      } catch (e) {
+        if (!e || e.name !== 'AbortError') {
+          console.warn('Smart queue replenishment error:', e);
+        }
+      } finally {
+        if (mySeq === smartFetchSeq) {
+          isFetchingRecommendation = false;
+          activeRecPromise = null;
         }
       }
-    } catch (e) {
-      if (!e || e.name !== 'AbortError') {
-        console.warn('Smart queue replenishment error:', e);
-      }
-    } finally {
-      if (mySeq === smartFetchSeq) {
-        isFetchingRecommendation = false;
-      }
-    }
+    })();
+
+    activeRecPromise = run;
+    return run;
   }
 
   // Instant zero-delay deck swap
@@ -1934,9 +2006,15 @@
       }
     }
 
-    // 2. If queue is dry, fetch on-the-fly
+    // 2. If queue is dry, wait on an in-flight rec fetch for this artist or fetch fresh on-the-fly
     elements.pipelineStatus.textContent = '✨ Finding next track...';
-    await replenishSmartQueue(true);
+    const curSeedKey = getPrimaryArtistKey(state.currentTrack);
+    if (isFetchingRecommendation && activeRecPromise && smartQueueSeedArtist === curSeedKey) {
+      await activeRecPromise;
+    }
+    if (smartAutoplayQueue.length === 0) {
+      await replenishSmartQueue(true);
+    }
 
     while (smartAutoplayQueue.length > 0) {
       const next = smartAutoplayQueue.shift();
@@ -1947,13 +2025,13 @@
       }
     }
 
-    // 3. Fallback: Category or current list tracks strictly matching active platform
+    // 3. Fallback: Category or current list tracks strictly matching active platform (weighted by similarity)
     if (state.discoverData && state.discoverData.categories) {
       const activeCat = state.discoverData.categories[state.activeCategory]?.tracks || [];
       const pool = activeCat.length > 0 ? activeCat : Object.values(state.discoverData.categories).flatMap(c => c.tracks || []);
       const candidates = pool.filter(c => (!c.source || c.source === state.activeSource) && (!state.currentTrack || c.id !== state.currentTrack.id) && !deadTracksSet.has(c.id));
       if (candidates.length > 0) {
-        const cand = candidates[Math.floor(Math.random() * candidates.length)];
+        const cand = pickSmartShuffleFromPool(candidates) || candidates[Math.floor(Math.random() * candidates.length)];
         cand.reason = 'Category Radio';
         playTrackImmediately(cand);
         replenishSmartQueue();
@@ -1991,6 +2069,8 @@
     if (seedChanged) {
       smartAutoplayQueue = [];
       smartQueueSeedArtist = newArtistKey;
+      currentSimilarArtists.clear();
+      currentSeedGenre = 'unknown';
     }
 
     preloadedTrack = null;

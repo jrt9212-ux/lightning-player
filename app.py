@@ -737,11 +737,13 @@ def record_track_played(track_info):
     save_library_to_disk(lib)
     log(f"Recorded track play: '{title}' by '{artist}' -> Primary: '{primary_artist}', Features: {secondary_artists}")
 
-RECENT_RECOMMENDED_IDS = deque(maxlen=100)
-RECENT_RECOMMENDED_KEYS = deque(maxlen=150)
+RECENT_RECOMMENDED_IDS = deque(maxlen=40)
+RECENT_RECOMMENDED_KEYS = deque(maxlen=60)
 
 SIMILAR_ARTISTS_CACHE = {}
 YT_MIX_CACHE = {}
+DEEZER_ARTIST_CACHE = {}
+SPOTIFY_RADIO_POOL_CACHE = {}
 REC_CACHE_LOCK = threading.Lock()
 
 # Genre taxonomy and clustering for intelligent, genre-locked recommendations
@@ -790,10 +792,30 @@ def init_genre_catalog():
             continue
         cdata = cat.get(src, {}).get(cname, {})
         tracks = cdata.get("tracks", [])
+        # Pass 1: assign lead/primary artists per category first so cameo features don't hijack a featured artist's home genre
         for t in tracks:
             t_copy = dict(t)
             t_copy["source"] = src
             FAMILY_TO_TRACKS[fam][src].append(t_copy)
+            art = t.get("artist", "")
+            if art:
+                parts = re.split(r'\s*(?:feat\.?|ft\.?|&|,|x)\s+', art, flags=re.IGNORECASE)
+                lead = (parts[0] if parts else "").strip()
+                if lead and len(lead) > 1:
+                    low = lead.lower()
+                    if low not in ARTIST_TO_FAMILY:
+                        ARTIST_TO_FAMILY[low] = fam
+                        FAMILY_TO_ARTISTS[fam].add(lead)
+                if art.lower() not in ARTIST_TO_FAMILY:
+                    ARTIST_TO_FAMILY[art.lower()] = fam
+                    FAMILY_TO_ARTISTS[fam].add(art)
+    # Pass 2: index secondary featured collaborators only if not already claimed as a lead artist
+    for src, cname in cat_order:
+        fam = CATEGORY_TO_FAMILY.get(cname)
+        if not fam:
+            continue
+        cdata = cat.get(src, {}).get(cname, {})
+        for t in cdata.get("tracks", []):
             art = t.get("artist", "")
             if art:
                 for sub_art in re.split(r'\s*(?:feat\.?|ft\.?|&|,|x)\s+', art, flags=re.IGNORECASE):
@@ -803,9 +825,6 @@ def init_genre_catalog():
                         if low not in ARTIST_TO_FAMILY:
                             ARTIST_TO_FAMILY[low] = fam
                             FAMILY_TO_ARTISTS[fam].add(clean_art)
-                if art.lower() not in ARTIST_TO_FAMILY:
-                    ARTIST_TO_FAMILY[art.lower()] = fam
-                    FAMILY_TO_ARTISTS[fam].add(art)
     GENRE_CATALOG_INITIALIZED = True
     log(f"Genre catalog initialized: {len(ARTIST_TO_FAMILY)} artists indexed across {len(FAMILY_TO_ARTISTS)} genre families.")
 
@@ -890,6 +909,70 @@ def detect_genre_family(seed_title, seed_artist):
 
     return "unknown"
 
+def get_deezer_artist_info(artist_name):
+    """Resolve and cache canonical Deezer artist ID & name for an artist."""
+    clean_name = (artist_name or "").strip()
+    if not clean_name or clean_name.lower() == "unknown artist":
+        return None, ""
+    key = clean_name.lower()
+    now = time.time()
+    with REC_CACHE_LOCK:
+        cached = DEEZER_ARTIST_CACHE.get(key)
+        if cached and now - cached[0] < 21600:
+            return cached[1], cached[2]
+
+    aid, official_name = None, ""
+    try:
+        r1 = STREAM_SESSION.get(
+            f"https://api.deezer.com/search/artist?q={urllib.parse.quote(clean_name)}&limit=5",
+            timeout=2.8
+        )
+        if r1.status_code == 200:
+            artists = r1.json().get("data") or []
+            if artists:
+                best = artists[0]
+                for a in artists:
+                    if (a.get("name") or "").strip().lower() == key:
+                        best = a
+                        break
+                aid = best.get("id")
+                official_name = (best.get("name") or clean_name).strip()
+    except Exception as e:
+        log(f"Deezer artist lookup skipped for '{clean_name}': {e}")
+
+    with REC_CACHE_LOCK:
+        if len(DEEZER_ARTIST_CACHE) > 400:
+            DEEZER_ARTIST_CACHE.clear()
+        DEEZER_ARTIST_CACHE[key] = (now, aid, official_name)
+    return aid, official_name
+
+def _format_deezer_track(tr, sim_tier=0):
+    """Convert a Deezer track object into a Spotify-mode track dict & register metadata."""
+    if not isinstance(tr, dict):
+        return None
+    dz_id = tr.get("id")
+    title = (tr.get("title") or tr.get("title_short") or "").strip()
+    art_obj = tr.get("artist") or {}
+    artist = (art_obj.get("name") or "").strip()
+    dur_s = int(tr.get("duration") or 0)
+    if not dz_id or not title or not artist or dur_s < 30 or dur_s > 600:
+        return None
+    tid = f"sp-dz-{dz_id}"
+    m, s_sec = divmod(dur_s, 60)
+    alb = tr.get("album") or {}
+    thumb = alb.get("cover_big") or alb.get("cover_medium") or alb.get("cover_small") or ""
+    SPOTIFY_META_CACHE[tid] = (title, artist)
+    return {
+        "id": tid,
+        "source": "spotify",
+        "title": title,
+        "artist": artist,
+        "duration": f"{m}:{s_sec:02d}",
+        "thumbnail": thumb,
+        "_sim_tier": sim_tier,
+        "_dz_lead": artist.lower(),
+    }
+
 def get_deezer_similar_artists(artist_name, limit=8):
     """Fetch closely related artists in the exact sub-genre/era via Deezer related-artist graph."""
     clean_name = (artist_name or "").strip()
@@ -904,20 +987,21 @@ def get_deezer_similar_artists(artist_name, limit=8):
 
     similar = []
     try:
-        r1 = STREAM_SESSION.get(
-            f"https://api.deezer.com/search/artist?q={urllib.parse.quote(clean_name)}&limit=1",
-            timeout=2.8
-        )
-        if r1.status_code == 200:
-            artists = r1.json().get("data") or []
-            if artists:
-                aid = artists[0].get("id")
-                r2 = STREAM_SESSION.get(
-                    f"https://api.deezer.com/artist/{aid}/related?limit={limit}",
-                    timeout=2.8
-                )
-                if r2.status_code == 200:
-                    similar = [a["name"] for a in (r2.json().get("data") or []) if a.get("name")]
+        aid, _ = get_deezer_artist_info(clean_name)
+        if aid:
+            r2 = STREAM_SESSION.get(
+                f"https://api.deezer.com/artist/{aid}/related?limit={max(limit, 8)}",
+                timeout=2.8
+            )
+            if r2.status_code == 200:
+                rel_items = r2.json().get("data") or []
+                for a in rel_items:
+                    nm = (a.get("name") or "").strip()
+                    if nm:
+                        similar.append(nm)
+                        if a.get("id"):
+                            with REC_CACHE_LOCK:
+                                DEEZER_ARTIST_CACHE.setdefault(nm.lower(), (now, a["id"], nm))
     except Exception as e:
         log(f"Deezer related-artist lookup skipped for '{clean_name}': {e}")
 
@@ -926,6 +1010,157 @@ def get_deezer_similar_artists(artist_name, limit=8):
             SIMILAR_ARTISTS_CACHE.clear()
         SIMILAR_ARTISTS_CACHE[key] = (now, similar)
     return similar[:limit]
+
+def get_deezer_spotify_radio_pool(primary_seed, secondary_seeds=None, limit_related=6):
+    """Fetch high-precision curated artist radio + lead-artist-filtered related top tracks from Deezer."""
+    clean_seed = (primary_seed or "").strip()
+    if not clean_seed or clean_seed.lower() == "unknown artist":
+        return [], []
+    key = clean_seed.lower()
+    now = time.time()
+
+    with REC_CACHE_LOCK:
+        cached = SPOTIFY_RADIO_POOL_CACHE.get(key)
+        if cached and now - cached[0] < 1800:
+            tracks_copy = []
+            for item in cached[1]:
+                SPOTIFY_META_CACHE[item["id"]] = (item["title"], item["artist"])
+                tracks_copy.append(dict(item))
+            return tracks_copy, list(cached[2])
+
+    aid, official_seed_name = get_deezer_artist_info(clean_seed)
+    if not aid:
+        return [], []
+
+    radio_raw = []
+    seed_top_raw = []
+    related_items = []
+    rel_names = []
+
+    def _fetch_radio():
+        r = STREAM_SESSION.get(f"https://api.deezer.com/artist/{aid}/radio?limit=25", timeout=3.0)
+        return (r.json().get("data") or []) if r.status_code == 200 else []
+
+    def _fetch_related():
+        r = STREAM_SESSION.get(f"https://api.deezer.com/artist/{aid}/related?limit=8", timeout=2.8)
+        return (r.json().get("data") or []) if r.status_code == 200 else []
+
+    def _fetch_top(ra_id, ra_name, top_lim=5, max_keep=5):
+        r = STREAM_SESSION.get(f"https://api.deezer.com/artist/{ra_id}/top?limit={top_lim}", timeout=2.8)
+        items = (r.json().get("data") or []) if r.status_code == 200 else []
+        ra_low = ra_name.strip().lower()
+        filtered = []
+        for tr in items:
+            lead_name = ((tr.get("artist") or {}).get("name") or "").strip()
+            _, lead_pri, _ = parse_track_metadata("", lead_name)
+            lead_low = (lead_pri or lead_name).strip().lower()
+            # Strict lead-artist equality prevents cameo pollution (e.g. pop/EDM tracks featuring a rap/RnB artist)
+            if lead_low == ra_low:
+                filtered.append(tr)
+        return filtered[:max_keep]
+
+    pool_tracks = []
+    seen_dz_ids = set()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=9) as ex:
+            f_rad = ex.submit(_fetch_radio)
+            f_rel = ex.submit(_fetch_related)
+            f_seed_top = ex.submit(_fetch_top, aid, official_seed_name or clean_seed, 8, 8)
+            try:
+                related_items = f_rel.result(timeout=3.0) or []
+            except Exception:
+                related_items = []
+
+            rel_targets = []
+            seen_target_ids = {aid}
+            for ra in related_items:
+                nm = (ra.get("name") or "").strip()
+                rid = ra.get("id")
+                if nm:
+                    rel_names.append(nm)
+                    if rid:
+                        with REC_CACHE_LOCK:
+                            DEEZER_ARTIST_CACHE.setdefault(nm.lower(), (now, rid, nm))
+                        if rid not in seen_target_ids and len(rel_targets) < limit_related:
+                            seen_target_ids.add(rid)
+                            rel_targets.append((rid, nm))
+
+            if secondary_seeds:
+                for sec in secondary_seeds[:2]:
+                    if sec and sec.strip().lower() != key:
+                        s_aid, s_name = get_deezer_artist_info(sec)
+                        if s_aid and s_aid not in seen_target_ids:
+                            seen_target_ids.add(s_aid)
+                            rel_targets.append((s_aid, s_name or sec))
+
+            top_futs = [ex.submit(_fetch_top, rid, rname, 5, 5) for rid, rname in rel_targets]
+            try:
+                radio_raw = f_rad.result(timeout=3.2) or []
+            except Exception:
+                radio_raw = []
+            try:
+                seed_top_raw = f_seed_top.result(timeout=2.8) or []
+            except Exception:
+                seed_top_raw = []
+
+            rel_top_raw = []
+            if top_futs:
+                done, _ = concurrent.futures.wait(top_futs, timeout=3.0)
+                for tf in top_futs:
+                    if tf in done:
+                        try:
+                            rel_top_raw.extend(tf.result() or [])
+                        except Exception:
+                            pass
+
+        # Populate SIMILAR_ARTISTS_CACHE so caller does not need a duplicate /related round-trip
+        if rel_names:
+            with REC_CACHE_LOCK:
+                if len(SIMILAR_ARTISTS_CACHE) > 200:
+                    SIMILAR_ARTISTS_CACHE.clear()
+                SIMILAR_ARTISTS_CACHE[key] = (now, rel_names)
+
+        # Tier 0: Curated Radio tracks from other artists + lead-matched Related Artist Top tracks
+        # Tier 1: Same primary_seed tracks (from Radio + Seed Top)
+        for tr in radio_raw:
+            dz_id = tr.get("id")
+            if not dz_id or dz_id in seen_dz_ids:
+                continue
+            lead_name = ((tr.get("artist") or {}).get("name") or "").strip()
+            _, lead_pri, _ = parse_track_metadata("", lead_name)
+            tier = 1 if (lead_pri or lead_name).strip().lower() == key else 0
+            fmt = _format_deezer_track(tr, sim_tier=tier)
+            if fmt:
+                seen_dz_ids.add(dz_id)
+                pool_tracks.append(fmt)
+
+        for tr in rel_top_raw:
+            dz_id = tr.get("id")
+            if not dz_id or dz_id in seen_dz_ids:
+                continue
+            fmt = _format_deezer_track(tr, sim_tier=0)
+            if fmt:
+                seen_dz_ids.add(dz_id)
+                pool_tracks.append(fmt)
+
+        for tr in seed_top_raw:
+            dz_id = tr.get("id")
+            if not dz_id or dz_id in seen_dz_ids:
+                continue
+            fmt = _format_deezer_track(tr, sim_tier=1)
+            if fmt:
+                seen_dz_ids.add(dz_id)
+                pool_tracks.append(fmt)
+    except Exception as e:
+        log(f"Deezer Spotify radio pool error for '{clean_seed}': {e}")
+
+    if pool_tracks:
+        with REC_CACHE_LOCK:
+            if len(SPOTIFY_RADIO_POOL_CACHE) > 120:
+                SPOTIFY_RADIO_POOL_CACHE.clear()
+            SPOTIFY_RADIO_POOL_CACHE[key] = (now, [dict(x) for x in pool_tracks], list(rel_names))
+
+    return [dict(x) for x in pool_tracks], list(rel_names)
 
 def get_youtube_mix_radio(video_id, limit=20):
     """Extract YouTube's curated Up-Next / RD Mix radio graph for a seed video ID."""
@@ -1047,7 +1282,7 @@ def _interleave_similar_tracks(candidates, primary_seed, max_items=20):
 
     return selected
 
-def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube", exclude_ids=None, exclude_titles=None):
+def _compute_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube", exclude_ids=None, exclude_titles=None, record_history=True):
     if exclude_ids is None:
         exclude_ids = set()
     else:
@@ -1070,25 +1305,39 @@ def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube"
     seed_family = detect_genre_family(seed_title, seed_artist)
     log(f"Smart Radio seed: '{clean_title}' | Primary: '{primary_seed}' | Genre: '{seed_family}' | Source: {source}")
 
-    # Parallel similarity discovery: Deezer related artists + YouTube Mix RD radio (if YT seed)
+    # Parallel similarity discovery:
+    # - Spotify mode: curated Deezer Artist Radio + lead-matched Related Top tracks (cached 30m, avoids noisy iTunes text search)
+    # - YouTube mode: Deezer related artists + YouTube Mix RD radio + targeted official-audio queries
     is_sp_only = (source == "spotify")
     is_yt_only = (source == "youtube")
     is_mixed = not (is_sp_only or is_yt_only)
 
     deezer_similars = []
+    deezer_sp_pool = []
     mix_tracks = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as sim_exec:
-        f_dz = sim_exec.submit(get_deezer_similar_artists, primary_seed, 7)
-        f_mix = sim_exec.submit(get_youtube_mix_radio, seed_id, 20) if (not is_sp_only and seed_id and len(seed_id) == 11 and not seed_id.startswith("sp-")) else None
-        try:
-            deezer_similars = f_dz.result(timeout=3.2) or []
-        except Exception:
-            deezer_similars = []
-        if f_mix:
+
+    if is_sp_only:
+        deezer_sp_pool, deezer_similars = get_deezer_spotify_radio_pool(
+            primary_seed, secondary_seeds=secondary_seeds, limit_related=6
+        )
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as sim_exec:
+            f_dz = sim_exec.submit(get_deezer_spotify_radio_pool, primary_seed, secondary_seeds, 6) if is_mixed else sim_exec.submit(get_deezer_similar_artists, primary_seed, 7)
+            f_mix = sim_exec.submit(get_youtube_mix_radio, seed_id, 20) if (seed_id and len(seed_id) == 11 and not seed_id.startswith("sp-")) else None
             try:
-                mix_tracks = f_mix.result(timeout=3.2) or []
+                res_dz = f_dz.result(timeout=3.4)
+                if is_mixed and isinstance(res_dz, tuple):
+                    deezer_sp_pool, deezer_similars = res_dz
+                else:
+                    deezer_similars = res_dz or []
             except Exception:
-                mix_tracks = []
+                deezer_similars = []
+                deezer_sp_pool = []
+            if f_mix:
+                try:
+                    mix_tracks = f_mix.result(timeout=3.2) or []
+                except Exception:
+                    mix_tracks = []
 
     # Supplement with same-genre catalog artists & taste favorites matching the SAME genre family
     fam_artists = [
@@ -1107,7 +1356,7 @@ def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube"
 
     sim_artists_ordered = []
     seen_sim_low = {primary_seed.lower()}
-    for cand_a in (deezer_similars + secondary_seeds + fav_candidates[:2] + (random.sample(fam_artists, min(3, len(fam_artists))) if fam_artists else [])):
+    for cand_a in (deezer_similars + secondary_seeds + fav_candidates[:3] + (random.sample(fam_artists, min(4, len(fam_artists))) if fam_artists else [])):
         c_low = (cand_a or "").strip().lower()
         if c_low and c_low not in seen_sim_low and c_low != "unknown artist":
             seen_sim_low.add(c_low)
@@ -1119,12 +1368,16 @@ def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube"
             if sa.lower() not in ARTIST_TO_FAMILY:
                 ARTIST_TO_FAMILY[sa.lower()] = seed_family
 
-    # Build targeted platform queries emphasizing similar sibling artists first, plus other tracks by primary_seed
+    # Build targeted platform queries
     sp_queries = []
     yt_queries = []
 
-    if is_sp_only or is_mixed:
-        for sa in sim_artists_ordered[:5]:
+    raw_sp = list(deezer_sp_pool)
+    raw_yt = []
+
+    # Only fall back to iTunes search_spotify if Deezer returned < 8 tracks (e.g. obscure or Unknown Artist seeds)
+    if (is_sp_only or is_mixed) and len(raw_sp) < 8:
+        for sa in sim_artists_ordered[:4]:
             sp_queries.append((sa, 0))
         if primary_seed and primary_seed.lower() != "unknown artist":
             sp_queries.append((primary_seed, 1))
@@ -1137,9 +1390,6 @@ def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube"
             yt_queries.append((f"{sa} official audio", 0))
         if len(mix_tracks) < 8 and primary_seed and primary_seed.lower() != "unknown artist":
             yt_queries.append((f"{primary_seed} official audio", 1))
-
-    raw_sp = []
-    raw_yt = []
 
     # Tag Mix Radio tracks cleanly (tier 0 if different artist, tier 1 if same seed artist)
     for mt in mix_tracks:
@@ -1161,25 +1411,26 @@ def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube"
             item["_sim_tier"] = tier
         return res
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
-        f_sp = [executor.submit(run_sp_tagged, qt) for qt in sp_queries[:5]] if (is_sp_only or is_mixed) else []
-        f_yt = [executor.submit(run_yt_tagged, qt) for qt in yt_queries[:4]] if (is_yt_only or is_mixed) else []
+    if sp_queries or yt_queries:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
+            f_sp = [executor.submit(run_sp_tagged, qt) for qt in sp_queries[:4]]
+            f_yt = [executor.submit(run_yt_tagged, qt) for qt in yt_queries[:4]]
 
-        all_futures = f_sp + f_yt
-        if all_futures:
-            done, _ = concurrent.futures.wait(all_futures, timeout=3.8)
-            for f in f_sp:
-                if f in done:
-                    try:
-                        raw_sp.extend(f.result())
-                    except Exception:
-                        pass
-            for f in f_yt:
-                if f in done:
-                    try:
-                        raw_yt.extend(f.result())
-                    except Exception:
-                        pass
+            all_futures = f_sp + f_yt
+            if all_futures:
+                done, _ = concurrent.futures.wait(all_futures, timeout=3.8)
+                for f in f_sp:
+                    if f in done:
+                        try:
+                            raw_sp.extend(f.result())
+                        except Exception:
+                            pass
+                for f in f_yt:
+                    if f in done:
+                        try:
+                            raw_yt.extend(f.result())
+                        except Exception:
+                            pass
 
     seen_ids = set(exclude_ids or [])
     if seed_id:
@@ -1301,6 +1552,7 @@ def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube"
     for c in sp_ordered:
         c["source"] = "spotify"
         c.pop("_from_mix", None)
+        c.pop("_dz_lead", None)
         _, c_pri, _ = parse_track_metadata(c.get("title", ""), c.get("artist", ""))
         if primary_seed and primary_seed.lower() in (c.get("artist") or "").lower():
             c["reason"] = f"Spotify • More from {primary_seed}"
@@ -1312,6 +1564,7 @@ def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube"
     for c in yt_ordered:
         c["source"] = "youtube"
         c.pop("_from_mix", None)
+        c.pop("_dz_lead", None)
         _, c_pri, _ = parse_track_metadata(c.get("title", ""), c.get("artist", ""))
         if primary_seed and primary_seed.lower() in (c.get("artist") or "").lower():
             c["reason"] = f"YouTube • More from {primary_seed}"
@@ -1321,18 +1574,24 @@ def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube"
             c["reason"] = f"YouTube • {seed_family.capitalize()} Radio" if seed_family != "unknown" else f"YouTube • Radio for {primary_seed}"
 
     def _record_rec_history(recs):
-        for c in recs:
+        if not record_history:
+            return
+        for c in recs[:6]:
             RECENT_RECOMMENDED_IDS.append(c["id"])
             for k in get_song_title_keys(c.get("title", ""), c.get("artist", "")):
                 RECENT_RECOMMENDED_KEYS.append(k)
 
+    sim_meta = [sa.lower() for sa in sim_artists_ordered[:15]]
+
     if is_sp_only:
-        _record_rec_history(sp_ordered[:20])
-        return sp_ordered[:20]
+        final_recs = sp_ordered[:20]
+        _record_rec_history(final_recs)
+        return {"recommendations": final_recs, "similar_artists": sim_meta, "seed_genre": seed_family}
 
     if is_yt_only:
-        _record_rec_history(yt_ordered[:20])
-        return yt_ordered[:20]
+        final_recs = yt_ordered[:20]
+        _record_rec_history(final_recs)
+        return {"recommendations": final_recs, "similar_artists": sim_meta, "seed_genre": seed_family}
 
     interleaved = []
     first_pool = list(sp_ordered)
@@ -1343,8 +1602,23 @@ def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube"
         if second_pool:
             interleaved.append(second_pool.pop(0))
 
-    _record_rec_history(interleaved[:20])
-    return interleaved[:20]
+    final_recs = interleaved[:20]
+    _record_rec_history(final_recs)
+    return {"recommendations": final_recs, "similar_artists": sim_meta, "seed_genre": seed_family}
+
+def get_smart_recommendations_with_meta(seed_id, seed_title, seed_artist, source="youtube", exclude_ids=None, exclude_titles=None, record_history=True):
+    return _compute_smart_recommendations(
+        seed_id, seed_title, seed_artist,
+        source=source, exclude_ids=exclude_ids, exclude_titles=exclude_titles,
+        record_history=record_history
+    )
+
+def get_smart_recommendations(seed_id, seed_title, seed_artist, source="youtube", exclude_ids=None, exclude_titles=None, record_history=True):
+    return _compute_smart_recommendations(
+        seed_id, seed_title, seed_artist,
+        source=source, exclude_ids=exclude_ids, exclude_titles=exclude_titles,
+        record_history=record_history
+    ).get("recommendations", [])
 
 def log(msg):
     try:
@@ -1807,7 +2081,13 @@ def load_categories_catalog():
     if os.path.exists(target):
         try:
             with open(target, "r", encoding="utf-8") as f:
-                CATEGORIES_CATALOG = json.load(f)
+                loaded = json.load(f)
+                for plat in ["spotify", "youtube"]:
+                    for cname, cdata in loaded.get(plat, {}).items():
+                        for tr in cdata.get("tracks", []):
+                            if isinstance(tr, dict):
+                                tr["category"] = cname
+                CATEGORIES_CATALOG = loaded
                 return CATEGORIES_CATALOG
         except Exception as e:
             log(f"Error loading categories_catalog.json: {e}")
@@ -2528,7 +2808,8 @@ class DualStreamHandler(http.server.SimpleHTTPRequestHandler):
                     seed_title=seed_title,
                     seed_artist=seed_artist,
                     source=src,
-                    exclude_ids=[]
+                    exclude_ids=[],
+                    record_history=False
                 )
 
                 reason_str = f"Based on your listening to {seed_artist}" if top_artists else f"Curated trending picks for you"
@@ -2682,14 +2963,19 @@ class DualStreamHandler(http.server.SimpleHTTPRequestHandler):
             raw_ext = params.get("exclude_titles", [""])[0]
             exclude_titles = [x.strip() for x in raw_ext.split(",") if x.strip()]
 
-            recs = get_smart_recommendations(
+            rec_payload = get_smart_recommendations_with_meta(
                 seed_id, seed_title, seed_artist,
                 source=src, exclude_ids=exclude_ids, exclude_titles=exclude_titles
             )
+            recs = rec_payload.get("recommendations", [])
             if recs:
                 queue_preload_batch(recs[:3])
 
-            body = json.dumps({"recommendations": recs}).encode("utf-8")
+            body = json.dumps({
+                "recommendations": recs,
+                "similar_artists": rec_payload.get("similar_artists", []),
+                "seed_genre": rec_payload.get("seed_genre", "unknown")
+            }).encode("utf-8")
 
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

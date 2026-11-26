@@ -2959,3 +2959,128 @@ input[type="range"]::-moz-range-thumb {
   min-width: 0;
   margin-top: 2px;
 }
+
+/* ==========================================================================
+   Discord Rich Presence Sidebar Card & Modal
+   ========================================================================== */
+.discord-sidebar-card {
+  margin-top: 10px;
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(88, 101, 242, 0.08);
+  border: 1px solid rgba(129, 140, 248, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.discord-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.discord-card-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #e0e7ff;
+}
+
+.discord-glyph {
+  color: #818cf8;
+}
+
+.discord-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #64748b;
+}
+
+.discord-dot.connected {
+  background: #22c55e;
+  box-shadow: 0 0 8px rgba(34, 197, 94, 0.7);
+}
+
+.discord-dot.waiting {
+  background: #f59e0b;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.55);
+}
+
+.discord-dot.unconfigured {
+  background: #818cf8;
+}
+
+.discord-card-status {
+  font-size: 0.73rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.discord-config-btn {
+  margin-top: 2px;
+  width: 100%;
+  padding: 5px 10px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #e2e8f0;
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.discord-config-btn:hover {
+  background: rgba(129, 140, 248, 0.24);
+  border-color: rgba(129, 140, 248, 0.5);
+  color: #fff;
+}
+
+.discord-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  font-size: 0.84rem;
+  color: var(--text-main);
+  margin-bottom: 12px;
+  cursor: pointer;
+}
+
+.discord-toggle-row input {
+  width: 17px;
+  height: 17px;
+  accent-color: #818cf8;
+  cursor: pointer;
+}
+
+.discord-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(88, 101, 242, 0.08);
+  border: 1px solid rgba(129, 140, 248, 0.2);
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  margin-bottom: 12px;
+  line-height: 1.4;
+}
+
+.discord-modal-status {
+  margin-top: 8px;
+  font-size: 0.78rem;
+  color: #93c5fd;
+  min-height: 18px;
+}

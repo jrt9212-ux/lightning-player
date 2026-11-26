@@ -121,7 +121,20 @@
     winMinBtn: document.getElementById('winMinBtn'),
     winMaxBtn: document.getElementById('winMaxBtn'),
     winCloseBtn: document.getElementById('winCloseBtn'),
-    topNav: document.querySelector('.top-nav')
+    topNav: document.querySelector('.top-nav'),
+    // Discord Rich Presence
+    discordStatusCard: document.getElementById('discordStatusCard'),
+    discordStatusDot: document.getElementById('discordStatusDot'),
+    discordStatusText: document.getElementById('discordStatusText'),
+    openDiscordModalBtn: document.getElementById('openDiscordModalBtn'),
+    discordModal: document.getElementById('discordModal'),
+    closeDiscordModalBtn: document.getElementById('closeDiscordModalBtn'),
+    discordEnabledCheckbox: document.getElementById('discordEnabledCheckbox'),
+    openDevPortalLink: document.getElementById('openDevPortalLink'),
+    discordClientIdInput: document.getElementById('discordClientIdInput'),
+    discordModalStatus: document.getElementById('discordModalStatus'),
+    cancelDiscordModalBtn: document.getElementById('cancelDiscordModalBtn'),
+    saveDiscordRpcBtn: document.getElementById('saveDiscordRpcBtn')
   };
 
   // Range Slider Fill Utility (Hardware-Accelerated Dual-Layer DOM Fill)
@@ -2822,6 +2835,7 @@
       updatePlayPauseButton();
       elements.equalizerVisualizer.style.display = 'flex';
       ensureNextTrackPreloaded();
+      syncDiscordPresence(true, true);
     }).catch(err => {
       if (err && (err.name === 'AbortError' || err.code === 20)) {
         return;
@@ -2831,6 +2845,7 @@
         state.isPlaying = false;
         updatePlayPauseButton();
         elements.pipelineStatus.textContent = 'Click Play to start listening';
+        syncDiscordPresence(false, true);
         return;
       }
       console.warn('Instant deck play error:', err);
@@ -2838,6 +2853,7 @@
     });
 
     updateMediaSession(track);
+    syncDiscordPresence(true, true);
   }
 
   // Gracefully handles deck playback error without rapid skips or freezing
@@ -3074,6 +3090,7 @@
       }
       elements.equalizerVisualizer.style.display = 'flex';
       ensureNextTrackPreloaded();
+      syncDiscordPresence(true, true);
     }).catch(err => {
       // AbortError is triggered when another track is selected or user skips — do NOT cascade as error!
       if (err && (err.name === 'AbortError' || err.code === 20)) {
@@ -3084,6 +3101,7 @@
         state.isPlaying = false;
         updatePlayPauseButton();
         elements.pipelineStatus.textContent = 'Click Play to start listening';
+        syncDiscordPresence(false, true);
         return;
       }
       console.warn('Playback start error:', err);
@@ -3091,6 +3109,7 @@
     });
 
     updateMediaSession(track);
+    syncDiscordPresence(true, true);
   }
 
   function updateNowPlayingMeta(track) {
@@ -3278,6 +3297,7 @@
         updatePlayPauseButton();
         elements.equalizerVisualizer.style.display = 'flex';
         elements.pipelineStatus.textContent = (state.currentTrack && state.currentTrack.reason) ? `✨ ${state.currentTrack.reason}` : 'Playing';
+        syncDiscordPresence(true);
       });
 
       deck.addEventListener('pause', () => {
@@ -3286,6 +3306,7 @@
         updatePlayPauseButton();
         elements.equalizerVisualizer.style.display = 'none';
         elements.pipelineStatus.textContent = 'Paused';
+        syncDiscordPresence(false, true);
       });
 
       deck.addEventListener('waiting', () => {
@@ -3296,6 +3317,19 @@
       deck.addEventListener('playing', () => {
         if (deck !== currentDeck) return;
         elements.pipelineStatus.textContent = (state.currentTrack && state.currentTrack.reason) ? `✨ ${state.currentTrack.reason}` : 'Playing';
+        syncDiscordPresence(true);
+      });
+
+      deck.addEventListener('seeked', () => {
+        if (deck !== currentDeck) return;
+        syncDiscordPresence(state.isPlaying, true);
+      });
+
+      deck.addEventListener('loadedmetadata', () => {
+        if (deck !== currentDeck) return;
+        if (state.isPlaying) {
+          syncDiscordPresence(true, true);
+        }
       });
 
       deck.addEventListener('timeupdate', () => {
@@ -3327,6 +3361,7 @@
         if (state.isLooping && state.currentTrack) {
           deck.currentTime = 0;
           deck.play().catch(() => {});
+          syncDiscordPresence(true, true);
         } else {
           playNextTrack();
         }
@@ -3675,6 +3710,7 @@
         elements.audioEngine.currentTime = target;
       }
       state.isScrubbing = false;
+      syncDiscordPresence(state.isPlaying, true);
     });
 
     // Global release to guarantee scrubber & header drag state never lock up
@@ -3693,7 +3729,7 @@
       isHeaderDragging = false;
     });
 
-    // Category Pill Bar: Lock vertical scroll to 0 and redirect mouse wheel horizontally
+    // Category Pill Bar: Lock vertical scroll to 0 and redirect mouse wheel horizontally when scrollable
     if (elements.categoryPillBar) {
       elements.categoryPillBar.scrollTop = 0;
       elements.categoryPillBar.addEventListener('scroll', () => {
@@ -3702,7 +3738,8 @@
         }
       });
       elements.categoryPillBar.addEventListener('wheel', (e) => {
-        if (e.deltaY !== 0) {
+        const canScrollX = elements.categoryPillBar.scrollWidth > elements.categoryPillBar.clientWidth + 2;
+        if (canScrollX && e.deltaY !== 0) {
           e.preventDefault();
           elements.categoryPillBar.scrollLeft += e.deltaY;
         }
@@ -3717,6 +3754,42 @@
     });
 
     elements.muteBtn.addEventListener('click', toggleMute);
+
+    // Discord Rich Presence Modal Controls
+    if (elements.openDiscordModalBtn) {
+      elements.openDiscordModalBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openDiscordModal();
+      });
+    }
+    if (elements.discordStatusCard) {
+      elements.discordStatusCard.addEventListener('click', () => openDiscordModal());
+    }
+    if (elements.closeDiscordModalBtn) {
+      elements.closeDiscordModalBtn.addEventListener('click', closeDiscordModal);
+    }
+    if (elements.cancelDiscordModalBtn) {
+      elements.cancelDiscordModalBtn.addEventListener('click', closeDiscordModal);
+    }
+    if (elements.saveDiscordRpcBtn) {
+      elements.saveDiscordRpcBtn.addEventListener('click', saveDiscordConfig);
+    }
+    if (elements.discordModal) {
+      elements.discordModal.addEventListener('click', (e) => {
+        if (e.target === elements.discordModal) closeDiscordModal();
+      });
+    }
+    if (elements.discordClientIdInput) {
+      elements.discordClientIdInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') saveDiscordConfig();
+      });
+    }
+    if (elements.openDevPortalLink) {
+      elements.openDevPortalLink.addEventListener('click', (e) => {
+        e.preventDefault();
+        window.open('https://discord.com/developers/applications', '_blank', 'noopener');
+      });
+    }
   }
 
   // Modal & Playlist Action Handlers
@@ -3847,12 +3920,186 @@
     playTrackImmediately(list[0]);
   }
 
+  // =========================================================================
+  // DISCORD RICH PRESENCE ("Listening to Lightning Music")
+  // =========================================================================
+  let discordLastPayloadSig = '';
+  let discordStatusPollTimer = null;
+
+  function renderDiscordModalStatusText(st) {
+    if (!elements.discordModalStatus) return;
+    if (!st) {
+      elements.discordModalStatus.textContent = '';
+      elements.discordModalStatus.style.color = 'var(--text-secondary)';
+      return;
+    }
+    if (!st.enabled) {
+      elements.discordModalStatus.textContent = 'Discord Rich Presence is currently disabled.';
+      elements.discordModalStatus.style.color = 'var(--text-dim)';
+    } else if (!st.configured) {
+      elements.discordModalStatus.textContent = 'Paste your "Lightning Music" Discord Application ID to connect.';
+      elements.discordModalStatus.style.color = '#fbbf24';
+    } else if (st.connected) {
+      elements.discordModalStatus.textContent = 'Connected to Discord Desktop IPC — showing Lightning Music.';
+      elements.discordModalStatus.style.color = '#34d399';
+    } else {
+      const reason = st.last_error ? ` (${st.last_error})` : '';
+      elements.discordModalStatus.textContent = `Configured — waiting for Discord desktop client${reason}.`;
+      elements.discordModalStatus.style.color = 'var(--text-secondary)';
+    }
+  }
+
+  function updateDiscordSidebarUI(st) {
+    if (!st || !elements.discordStatusDot || !elements.discordStatusText) return;
+    elements.discordStatusDot.className = 'discord-dot';
+    if (!st.enabled) {
+      elements.discordStatusText.textContent = 'Disabled';
+      elements.discordStatusCard?.setAttribute('title', 'Discord Rich Presence disabled');
+    } else if (!st.configured) {
+      elements.discordStatusDot.classList.add('unconfigured');
+      elements.discordStatusText.textContent = 'Set App ID';
+      elements.discordStatusCard?.setAttribute('title', 'Click Configure to enter your Lightning Music Application ID');
+    } else if (st.connected) {
+      elements.discordStatusDot.classList.add('connected');
+      elements.discordStatusText.textContent = 'Connected';
+      elements.discordStatusCard?.setAttribute('title', 'Discord Rich Presence active: Lightning Music');
+    } else {
+      elements.discordStatusDot.classList.add('waiting');
+      elements.discordStatusText.textContent = 'Discord idle';
+      elements.discordStatusCard?.setAttribute('title', st.last_error || 'Waiting for Discord desktop app');
+    }
+    renderDiscordModalStatusText(st);
+  }
+
+  async function refreshDiscordStatus() {
+    try {
+      const res = await fetch('/api/discord_rpc');
+      if (!res.ok) return null;
+      const data = await res.json();
+      updateDiscordSidebarUI(data);
+      return data;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function syncDiscordPresence(isPlayingOverride, force = false) {
+    const track = state.currentTrack;
+    const isPlaying = typeof isPlayingOverride === 'boolean' ? isPlayingOverride : Boolean(state.isPlaying);
+    const deck = elements.audioEngine;
+    const rawPos = (deck && isFinite(deck.currentTime)) ? deck.currentTime : 0;
+    const rawDur = (deck && isFinite(deck.duration) && deck.duration > 0)
+      ? deck.duration
+      : (track && isFinite(Number(track.duration)) ? Number(track.duration) : 0);
+
+    const trackKey = track ? (track.id || track.title || '') : '';
+    const sig = isPlaying && track
+      ? `${trackKey}|1|${Math.round(rawPos)}|${Math.round(rawDur)}`
+      : `${trackKey}|0`;
+
+    if (!force && sig === discordLastPayloadSig) return;
+    discordLastPayloadSig = sig;
+
+    const payload = (!track || !isPlaying)
+      ? { is_playing: false }
+      : {
+          title: track.title || 'Unknown Title',
+          artist: track.artist || 'Unknown Artist',
+          thumbnail: track.thumbnail || '',
+          source: track.source || state.activeSource || 'youtube',
+          album: track.album || '',
+          is_playing: true,
+          position: Math.max(0, rawPos),
+          duration: Math.max(0, rawDur)
+        };
+
+    fetch('/api/discord_rpc', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    })
+      .then(res => (res.ok ? res.json() : null))
+      .then(data => {
+        if (data && typeof data === 'object') {
+          updateDiscordSidebarUI(data);
+        }
+      })
+      .catch(() => {});
+  }
+
+  async function openDiscordModal() {
+    if (!elements.discordModal) return;
+    elements.discordModal.style.display = 'flex';
+    const st = await refreshDiscordStatus();
+    if (st) {
+      if (elements.discordEnabledCheckbox) {
+        elements.discordEnabledCheckbox.checked = Boolean(st.enabled);
+      }
+      if (elements.discordClientIdInput) {
+        elements.discordClientIdInput.value = st.client_id || '';
+      }
+    }
+    if (elements.discordClientIdInput && !elements.discordClientIdInput.value) {
+      setTimeout(() => elements.discordClientIdInput.focus(), 50);
+    }
+  }
+
+  function closeDiscordModal() {
+    if (!elements.discordModal) return;
+    elements.discordModal.style.display = 'none';
+  }
+
+  async function saveDiscordConfig() {
+    const clientId = (elements.discordClientIdInput?.value || '').trim();
+    const enabled = Boolean(elements.discordEnabledCheckbox ? elements.discordEnabledCheckbox.checked : true);
+
+    if (clientId && !/^\d{15,22}$/.test(clientId)) {
+      if (elements.discordModalStatus) {
+        elements.discordModalStatus.textContent = 'Application ID must be a numeric Discord ID (17-20 digits).';
+        elements.discordModalStatus.style.color = '#f87171';
+      }
+      return;
+    }
+
+    if (elements.saveDiscordRpcBtn) {
+      elements.saveDiscordRpcBtn.disabled = true;
+      elements.saveDiscordRpcBtn.textContent = 'Saving...';
+    }
+
+    try {
+      const res = await fetch('/api/discord_rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client_id: clientId, enabled })
+      });
+      const data = await res.json();
+      updateDiscordSidebarUI(data);
+      if (state.isPlaying && state.currentTrack) {
+        setTimeout(() => syncDiscordPresence(true, true), 250);
+      }
+      closeDiscordModal();
+    } catch (e) {
+      if (elements.discordModalStatus) {
+        elements.discordModalStatus.textContent = 'Failed to save Discord settings.';
+        elements.discordModalStatus.style.color = '#f87171';
+      }
+    } finally {
+      if (elements.saveDiscordRpcBtn) {
+        elements.saveDiscordRpcBtn.disabled = false;
+        elements.saveDiscordRpcBtn.textContent = 'Save & Connect';
+      }
+    }
+  }
+
   // Boot Application
   function init() {
     loadSavedData();
     initEventListeners();
     setVolume(state.volume);
     loadPopularTracks();
+    refreshDiscordStatus();
+    if (discordStatusPollTimer) clearInterval(discordStatusPollTimer);
+    discordStatusPollTimer = setInterval(refreshDiscordStatus, 12000);
 
     // Initialize slider fills via top-level updateSliderFill
     if (elements.progressBar) {
@@ -3943,8 +4190,11 @@
     setTimeout(pollUpdateStatus, 3000);
     setInterval(pollUpdateStatus, 600000);
 
-    // Send shutdown beacon when window is closed
+    // Clear Discord Rich Presence & send shutdown beacon when window is closed
     window.addEventListener('beforeunload', () => {
+      try {
+        navigator.sendBeacon('/api/discord_rpc', new Blob(['{}'], { type: 'application/json' }));
+      } catch (e) {}
       try {
         navigator.sendBeacon('/api/shutdown');
       } catch (e) {}

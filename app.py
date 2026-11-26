@@ -13,6 +13,7 @@ import random
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 import webbrowser
 import gc
 import ctypes
@@ -399,6 +401,11 @@ def safe_close_window():
         CLOSING = True
     SHUTDOWN_REQUESTED = True
     log("Clean window shutdown triggered.")
+    try:
+        if "DISCORD_RPC" in globals() and DISCORD_RPC:
+            DISCORD_RPC.shutdown()
+    except Exception:
+        pass
     if WEBVIEW_WINDOW:
         try:
             WEBVIEW_WINDOW.destroy()
@@ -2324,6 +2331,367 @@ def get_cache_path(filename):
 STREAM_CACHE_FILE = get_cache_path("tubefast_cache.json")
 RESOLVE_CACHE_FILE = get_cache_path("tubefast_resolve_cache.json")
 DEAD_TRACKS_FILE = get_cache_path("tubefast_dead.json")
+DISCORD_CONFIG_FILE = get_cache_path("tubefast_discord.json")
+
+# Optional pre-configured Discord Application ID registered as "Lightning Music" on Discord Developer Portal
+DEFAULT_DISCORD_CLIENT_ID = ""
+
+class DiscordPresenceManager:
+    """Zero-dependency Windows named-pipe Discord Rich Presence engine (type 2 = Listening)."""
+
+    def __init__(self, config_path, pipe_prefix=r"\\.\pipe\discord-ipc-"):
+        self.config_path = config_path
+        self.pipe_prefix = pipe_prefix
+        self._lock = threading.Lock()
+        self._wakeup = threading.Event()
+        self._pipe = None
+        self._pipe_path = ""
+        self._enabled = True
+        self._client_id = ""
+        self._connected = False
+        self._last_error = ""
+        self._current_track = None
+        self._desired_seq = 0
+        self._sent_seq = -1
+        self._last_sent_sig = None
+        self._stop = False
+        self._load_config()
+        if self._enabled and self._client_id:
+            self._wakeup.set()
+        self._worker = threading.Thread(target=self._run_loop, name="DiscordRPCWorker", daemon=True)
+        self._worker.start()
+
+    def _load_config(self):
+        env_id = os.environ.get("LIGHTNING_DISCORD_CLIENT_ID", "").strip()
+        saved_id = ""
+        saved_enabled = True
+        if os.path.exists(self.config_path):
+            try:
+                with open(self.config_path, "r", encoding="utf-8") as f:
+                    cfg = json.load(f)
+                if isinstance(cfg, dict):
+                    saved_id = str(cfg.get("client_id") or "").strip()
+                    saved_enabled = bool(cfg.get("enabled", True))
+            except Exception:
+                pass
+        self._client_id = saved_id or DEFAULT_DISCORD_CLIENT_ID or env_id
+        self._enabled = saved_enabled
+
+    def _save_config(self):
+        try:
+            with open(self.config_path, "w", encoding="utf-8") as f:
+                json.dump({"client_id": self._client_id, "enabled": self._enabled}, f, indent=2)
+        except Exception as e:
+            log(f"Discord RPC config save error: {e}")
+
+    def get_status(self):
+        with self._lock:
+            return {
+                "enabled": self._enabled,
+                "configured": bool(self._client_id),
+                "client_id": self._client_id,
+                "connected": self._connected,
+                "last_error": self._last_error,
+                "current_track": dict(self._current_track) if self._current_track else None,
+            }
+
+    def configure(self, client_id=None, enabled=None):
+        with self._lock:
+            reconnect_needed = False
+            if client_id is not None:
+                clean_id = re.sub(r"\s+", "", str(client_id)).strip()
+                if clean_id != self._client_id:
+                    self._client_id = clean_id
+                    reconnect_needed = True
+            if enabled is not None:
+                new_en = bool(enabled)
+                if new_en != self._enabled:
+                    self._enabled = new_en
+                    if not self._enabled:
+                        reconnect_needed = True
+            self._save_config()
+            if reconnect_needed:
+                self._close_pipe_locked()
+                self._last_error = ""
+                self._last_sent_sig = None
+            self._desired_seq += 1
+        self._wakeup.set()
+        return self.get_status()
+
+    def update_presence(self, payload):
+        with self._lock:
+            if not isinstance(payload, dict) or not payload.get("title"):
+                self._current_track = None
+            else:
+                self._current_track = {
+                    "title": str(payload.get("title") or "").strip(),
+                    "artist": str(payload.get("artist") or "Unknown Artist").strip(),
+                    "thumbnail": str(payload.get("thumbnail") or "").strip(),
+                    "source": str(payload.get("source") or "youtube").strip(),
+                    "album": str(payload.get("album") or "").strip(),
+                    "is_playing": bool(payload.get("is_playing", False)),
+                    "position": float(payload.get("position") or 0.0),
+                    "duration": float(payload.get("duration") or 0.0),
+                    "updated_at": time.time(),
+                }
+            self._desired_seq += 1
+        self._wakeup.set()
+        return self.get_status()
+
+    def clear_presence(self):
+        return self.update_presence(None)
+
+    def shutdown(self):
+        self._stop = True
+        with self._lock:
+            self._current_track = None
+            self._desired_seq += 1
+        self._wakeup.set()
+        try:
+            self._worker.join(timeout=1.0)
+        except Exception:
+            pass
+        with self._lock:
+            self._close_pipe_locked()
+
+    def _close_pipe_locked(self):
+        if self._pipe is not None:
+            try:
+                self._pipe.close()
+            except Exception:
+                pass
+            self._pipe = None
+        self._pipe_path = ""
+        self._connected = False
+
+    @staticmethod
+    def _encode_packet(opcode, payload_dict):
+        raw = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
+        return struct.pack("<II", opcode, len(raw)) + raw
+
+    def _peek_available(self, pipe_file):
+        if os.name != "nt" or not kernel32:
+            return 8
+        try:
+            import msvcrt
+            handle = msvcrt.get_osfhandle(pipe_file.fileno())
+            avail = ctypes.c_uint32(0)
+            ok = kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
+            if ok:
+                return int(avail.value)
+        except Exception:
+            return 0
+        return 0
+
+    def _read_exact(self, pipe_file, nbytes, timeout=1.5):
+        buf = bytearray()
+        deadline = time.time() + timeout
+        while len(buf) < nbytes and time.time() < deadline and not self._stop:
+            avail = self._peek_available(pipe_file)
+            if avail > 0:
+                chunk = pipe_file.read(min(avail, nbytes - len(buf)))
+                if not chunk:
+                    return None
+                buf.extend(chunk)
+            else:
+                time.sleep(0.02)
+        return bytes(buf) if len(buf) == nbytes else None
+
+    def _read_packet(self, pipe_file, timeout=1.5):
+        hdr = self._read_exact(pipe_file, 8, timeout=timeout)
+        if not hdr or len(hdr) < 8:
+            return None, None
+        op, length = struct.unpack("<II", hdr)
+        if length == 0 or length > 262144:
+            return op, {}
+        raw = self._read_exact(pipe_file, length, timeout=max(1.0, timeout))
+        if not raw:
+            return None, None
+        try:
+            return op, json.loads(raw.decode("utf-8", errors="ignore"))
+        except Exception:
+            return op, {}
+
+    def _drain_pending(self, pipe_file):
+        while self._peek_available(pipe_file) >= 8:
+            self._read_packet(pipe_file, timeout=0.05)
+
+    def _connect_pipe(self, client_id):
+        if os.name != "nt" or not client_id:
+            return None, ""
+        last_err = ""
+        for idx in range(10):
+            path = f"{self.pipe_prefix}{idx}"
+            f = None
+            fd = None
+            try:
+                flags = os.O_RDWR | getattr(os, "O_BINARY", 0)
+                fd = os.open(path, flags)
+                f = os.fdopen(fd, "r+b", buffering=0)
+                fd = None
+                f.write(self._encode_packet(0, {"v": 1, "client_id": client_id}))
+                f.flush()
+                op, body = self._read_packet(f, timeout=1.5)
+                if op == 1 and isinstance(body, dict) and body.get("evt") != "ERROR":
+                    return f, path
+                if isinstance(body, dict) and body.get("data"):
+                    last_err = str((body["data"] or {}).get("message") or "Discord IPC handshake rejected")
+                else:
+                    last_err = "Discord IPC handshake rejected"
+                f.close()
+                f = None
+            except OSError as oe:
+                if not isinstance(oe, FileNotFoundError):
+                    last_err = str(oe)
+                if f is not None:
+                    try:
+                        f.close()
+                    except Exception:
+                        pass
+            except Exception as ex:
+                last_err = str(ex)
+                if f is not None:
+                    try:
+                        f.close()
+                    except Exception:
+                        pass
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except Exception:
+                        pass
+        return None, last_err or "Discord desktop client not running"
+
+    @staticmethod
+    def _build_activity(track_info):
+        if not track_info or not track_info.get("is_playing") or not track_info.get("title"):
+            return None, ("idle",)
+
+        title = track_info["title"][:128]
+        artist = (track_info.get("artist") or "Lightning Music")[:128]
+        src_label = "Spotify" if track_info.get("source") == "spotify" else "YouTube"
+        alb = track_info.get("album") or ""
+        thumb = track_info.get("thumbnail") or ""
+        dur = float(track_info.get("duration") or 0.0)
+        pos = float(track_info.get("position") or 0.0)
+        elapsed_since = max(0.0, time.time() - float(track_info.get("updated_at") or time.time()))
+        cur_pos = max(0.0, pos + elapsed_since)
+
+        now_sec = int(time.time())
+        start_ts = max(0, int(now_sec - cur_pos))
+        timestamps = {"start": start_ts}
+        if 1.0 < dur < 86400.0 and cur_pos < dur + 5.0:
+            timestamps["end"] = int(start_ts + dur)
+
+        assets = {
+            "large_text": (f"{alb} • Lightning Music" if alb else f"Lightning Music ({src_label})")[:128],
+            "small_text": f"Lightning Music • {src_label}",
+        }
+        if thumb.startswith(("http://", "https://")):
+            assets["large_image"] = thumb[:256]
+
+        activity = {
+            "type": 2,
+            "status_display_type": 0,
+            "details": title,
+            "state": artist,
+            "timestamps": timestamps,
+            "assets": assets,
+        }
+        sig = (title, artist, thumb, int(dur), round(pos), src_label)
+        return activity, sig
+
+    def _run_loop(self):
+        while not self._stop:
+            self._wakeup.wait(timeout=8.0)
+            self._wakeup.clear()
+
+            with self._lock:
+                enabled = self._enabled
+                client_id = self._client_id
+                seq = self._desired_seq
+                track = dict(self._current_track) if self._current_track else None
+                pipe = self._pipe
+
+            if self._stop:
+                break
+
+            if not enabled or not client_id:
+                if pipe is not None:
+                    try:
+                        clear_pkt = self._encode_packet(1, {
+                            "cmd": "SET_ACTIVITY",
+                            "args": {"pid": os.getpid(), "activity": None},
+                            "nonce": str(uuid.uuid4())
+                        })
+                        pipe.write(clear_pkt)
+                        pipe.flush()
+                    except Exception:
+                        pass
+                    with self._lock:
+                        self._close_pipe_locked()
+                        self._last_sent_sig = None
+                continue
+
+            if pipe is None:
+                new_pipe, info = self._connect_pipe(client_id)
+                with self._lock:
+                    if new_pipe is not None:
+                        self._pipe = new_pipe
+                        self._pipe_path = info
+                        self._connected = True
+                        self._last_error = ""
+                        pipe = new_pipe
+                    else:
+                        self._connected = False
+                        self._last_error = info
+                if pipe is None:
+                    continue
+
+            activity, sig = self._build_activity(track)
+            with self._lock:
+                if sig == self._last_sent_sig and seq == self._sent_seq:
+                    continue
+
+            cmd_payload = {
+                "cmd": "SET_ACTIVITY",
+                "args": {"pid": os.getpid(), "activity": activity},
+                "nonce": str(uuid.uuid4())
+            }
+            try:
+                self._drain_pending(pipe)
+                pipe.write(self._encode_packet(1, cmd_payload))
+                pipe.flush()
+                op, ack = self._read_packet(pipe, timeout=1.0)
+                with self._lock:
+                    if isinstance(ack, dict) and ack.get("evt") == "ERROR":
+                        self._last_error = str((ack.get("data") or {}).get("message") or "SET_ACTIVITY error")
+                    else:
+                        self._last_error = ""
+                        self._last_sent_sig = sig
+                        self._sent_seq = seq
+            except Exception as e:
+                with self._lock:
+                    self._close_pipe_locked()
+                    self._last_error = str(e)
+                    self._last_sent_sig = None
+
+        # Best-effort clear before worker exits
+        with self._lock:
+            if self._pipe is not None:
+                try:
+                    self._pipe.write(self._encode_packet(1, {
+                        "cmd": "SET_ACTIVITY",
+                        "args": {"pid": os.getpid(), "activity": None},
+                        "nonce": str(uuid.uuid4())
+                    }))
+                    self._pipe.flush()
+                except Exception:
+                    pass
+                self._close_pipe_locked()
+
+DISCORD_RPC = DiscordPresenceManager(DISCORD_CONFIG_FILE)
 
 def load_stream_cache():
     try:
@@ -3757,11 +4125,46 @@ class DualStreamHandler(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        if parsed.path == "/api/discord_rpc":
+            body = json.dumps(DISCORD_RPC.get_status()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         return super().do_GET()
 
     def do_POST(self):
         global SHUTDOWN_REQUESTED, IS_MAXIMIZED
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/discord_rpc":
+            try:
+                content_len = int(self.headers.get("Content-Length", 0))
+                post_body = self.rfile.read(content_len).decode("utf-8") if content_len > 0 else "{}"
+                data = json.loads(post_body) if post_body else {}
+                if "client_id" in data or "enabled" in data:
+                    status = DISCORD_RPC.configure(
+                        client_id=data.get("client_id"),
+                        enabled=data.get("enabled")
+                    )
+                else:
+                    status = DISCORD_RPC.update_presence(data)
+                body = json.dumps(status).encode("utf-8")
+            except Exception as e:
+                log(f"Discord RPC POST error: {e}")
+                body = json.dumps({"error": str(e)}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if parsed.path == "/api/library":
             try:
                 content_len = int(self.headers.get("Content-Length", 0))
@@ -4055,6 +4458,10 @@ if __name__ == "__main__":
             pass
 
     log("Shutting down server.")
+    try:
+        DISCORD_RPC.shutdown()
+    except Exception:
+        pass
     try:
         server.shutdown()
     except Exception:

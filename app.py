@@ -2333,15 +2333,16 @@ RESOLVE_CACHE_FILE = get_cache_path("tubefast_resolve_cache.json")
 DEAD_TRACKS_FILE = get_cache_path("tubefast_dead.json")
 DISCORD_CONFIG_FILE = get_cache_path("tubefast_discord.json")
 
-# Optional pre-configured Discord Application ID registered as "Lightning Music" on Discord Developer Portal
-DEFAULT_DISCORD_CLIENT_ID = ""
+# Pre-configured Discord Application ID registered as "Lightning Music" on Discord Developer Portal
+DEFAULT_DISCORD_CLIENT_ID = "1575660127984427098"
 
 class DiscordPresenceManager:
     """Zero-dependency Windows named-pipe Discord Rich Presence engine (type 2 = Listening)."""
 
-    def __init__(self, config_path, pipe_prefix=r"\\.\pipe\discord-ipc-"):
+    def __init__(self, config_path, pipe_prefix=r"\\.\pipe\discord-ipc-", default_client_id=None):
         self.config_path = config_path
         self.pipe_prefix = pipe_prefix
+        self.default_client_id = DEFAULT_DISCORD_CLIENT_ID if default_client_id is None else str(default_client_id)
         self._lock = threading.Lock()
         self._wakeup = threading.Event()
         self._pipe = None
@@ -2374,7 +2375,7 @@ class DiscordPresenceManager:
                     saved_enabled = bool(cfg.get("enabled", True))
             except Exception:
                 pass
-        self._client_id = saved_id or DEFAULT_DISCORD_CLIENT_ID or env_id
+        self._client_id = saved_id or self.default_client_id or env_id
         self._enabled = saved_enabled
 
     def _save_config(self):
@@ -2408,7 +2409,7 @@ class DiscordPresenceManager:
                 if new_en != self._enabled:
                     self._enabled = new_en
                     if not self._enabled:
-                        reconnect_needed = True
+                        self._last_sent_sig = None
             self._save_config()
             if reconnect_needed:
                 self._close_pipe_locked()
@@ -2522,45 +2523,57 @@ class DiscordPresenceManager:
         last_err = ""
         for idx in range(10):
             path = f"{self.pipe_prefix}{idx}"
-            f = None
-            fd = None
-            try:
-                flags = os.O_RDWR | getattr(os, "O_BINARY", 0)
-                fd = os.open(path, flags)
-                f = os.fdopen(fd, "r+b", buffering=0)
-                fd = None
-                f.write(self._encode_packet(0, {"v": 1, "client_id": client_id}))
-                f.flush()
-                op, body = self._read_packet(f, timeout=1.5)
-                if op == 1 and isinstance(body, dict) and body.get("evt") != "ERROR":
-                    return f, path
-                if isinstance(body, dict) and body.get("data"):
-                    last_err = str((body["data"] or {}).get("message") or "Discord IPC handshake rejected")
-                else:
-                    last_err = "Discord IPC handshake rejected"
-                f.close()
+            for attempt in range(2):
                 f = None
-            except OSError as oe:
-                if not isinstance(oe, FileNotFoundError):
+                fd = None
+                try:
+                    flags = os.O_RDWR | getattr(os, "O_BINARY", 0)
+                    fd = os.open(path, flags)
+                    f = os.fdopen(fd, "r+b", buffering=0)
+                    fd = None
+                    f.write(self._encode_packet(0, {"v": 1, "client_id": client_id}))
+                    f.flush()
+                    op, body = self._read_packet(f, timeout=1.5)
+                    if op == 1 and isinstance(body, dict) and body.get("evt") != "ERROR":
+                        return f, path
+                    if isinstance(body, dict) and body.get("data"):
+                        last_err = str((body["data"] or {}).get("message") or "Discord IPC handshake rejected")
+                    else:
+                        last_err = "Discord IPC handshake rejected"
+                    f.close()
+                    f = None
+                    break
+                except FileNotFoundError:
+                    break
+                except OSError as oe:
                     last_err = str(oe)
-                if f is not None:
-                    try:
-                        f.close()
-                    except Exception:
-                        pass
-            except Exception as ex:
-                last_err = str(ex)
-                if f is not None:
-                    try:
-                        f.close()
-                    except Exception:
-                        pass
-            finally:
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except Exception:
-                        pass
+                    if f is not None:
+                        try:
+                            f.close()
+                        except Exception:
+                            pass
+                    if attempt == 0:
+                        try:
+                            if kernel32:
+                                kernel32.WaitNamedPipeW(str(path), 350)
+                        except Exception:
+                            pass
+                        time.sleep(0.08)
+                        continue
+                except Exception as ex:
+                    last_err = str(ex)
+                    if f is not None:
+                        try:
+                            f.close()
+                        except Exception:
+                            pass
+                    break
+                finally:
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except Exception:
+                            pass
         return None, last_err or "Discord desktop client not running"
 
     @staticmethod

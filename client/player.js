@@ -122,19 +122,15 @@
     winMaxBtn: document.getElementById('winMaxBtn'),
     winCloseBtn: document.getElementById('winCloseBtn'),
     topNav: document.querySelector('.top-nav'),
-    // Discord Rich Presence
-    discordStatusCard: document.getElementById('discordStatusCard'),
+    // Settings & Discord Status
+    openSettingsBtn: document.getElementById('openSettingsBtn'),
     discordStatusDot: document.getElementById('discordStatusDot'),
-    discordStatusText: document.getElementById('discordStatusText'),
-    openDiscordModalBtn: document.getElementById('openDiscordModalBtn'),
-    discordModal: document.getElementById('discordModal'),
-    closeDiscordModalBtn: document.getElementById('closeDiscordModalBtn'),
+    settingsModal: document.getElementById('settingsModal'),
+    closeSettingsModalBtn: document.getElementById('closeSettingsModalBtn'),
+    doneSettingsModalBtn: document.getElementById('doneSettingsModalBtn'),
     discordEnabledCheckbox: document.getElementById('discordEnabledCheckbox'),
-    openDevPortalLink: document.getElementById('openDevPortalLink'),
-    discordClientIdInput: document.getElementById('discordClientIdInput'),
-    discordModalStatus: document.getElementById('discordModalStatus'),
-    cancelDiscordModalBtn: document.getElementById('cancelDiscordModalBtn'),
-    saveDiscordRpcBtn: document.getElementById('saveDiscordRpcBtn')
+    discordSwitchStateText: document.getElementById('discordSwitchStateText'),
+    discordModalStatus: document.getElementById('discordModalStatus')
   };
 
   // Range Slider Fill Utility (Hardware-Accelerated Dual-Layer DOM Fill)
@@ -3755,39 +3751,24 @@
 
     elements.muteBtn.addEventListener('click', toggleMute);
 
-    // Discord Rich Presence Modal Controls
-    if (elements.openDiscordModalBtn) {
-      elements.openDiscordModalBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        openDiscordModal();
+    // Settings Modal & Discord Status Toggle Controls
+    if (elements.openSettingsBtn) {
+      elements.openSettingsBtn.addEventListener('click', openSettingsModal);
+    }
+    if (elements.closeSettingsModalBtn) {
+      elements.closeSettingsModalBtn.addEventListener('click', closeSettingsModal);
+    }
+    if (elements.doneSettingsModalBtn) {
+      elements.doneSettingsModalBtn.addEventListener('click', closeSettingsModal);
+    }
+    if (elements.settingsModal) {
+      elements.settingsModal.addEventListener('click', (e) => {
+        if (e.target === elements.settingsModal) closeSettingsModal();
       });
     }
-    if (elements.discordStatusCard) {
-      elements.discordStatusCard.addEventListener('click', () => openDiscordModal());
-    }
-    if (elements.closeDiscordModalBtn) {
-      elements.closeDiscordModalBtn.addEventListener('click', closeDiscordModal);
-    }
-    if (elements.cancelDiscordModalBtn) {
-      elements.cancelDiscordModalBtn.addEventListener('click', closeDiscordModal);
-    }
-    if (elements.saveDiscordRpcBtn) {
-      elements.saveDiscordRpcBtn.addEventListener('click', saveDiscordConfig);
-    }
-    if (elements.discordModal) {
-      elements.discordModal.addEventListener('click', (e) => {
-        if (e.target === elements.discordModal) closeDiscordModal();
-      });
-    }
-    if (elements.discordClientIdInput) {
-      elements.discordClientIdInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') saveDiscordConfig();
-      });
-    }
-    if (elements.openDevPortalLink) {
-      elements.openDevPortalLink.addEventListener('click', (e) => {
-        e.preventDefault();
-        window.open('https://discord.com/developers/applications', '_blank', 'noopener');
+    if (elements.discordEnabledCheckbox) {
+      elements.discordEnabledCheckbox.addEventListener('change', (e) => {
+        toggleDiscordEnabled(Boolean(e.target.checked));
       });
     }
   }
@@ -3927,6 +3908,12 @@
   let discordStatusPollTimer = null;
 
   function renderDiscordModalStatusText(st) {
+    if (elements.discordEnabledCheckbox && st) {
+      elements.discordEnabledCheckbox.checked = Boolean(st.enabled);
+    }
+    if (elements.discordSwitchStateText && st) {
+      elements.discordSwitchStateText.textContent = st.enabled ? 'ON' : 'OFF';
+    }
     if (!elements.discordModalStatus) return;
     if (!st) {
       elements.discordModalStatus.textContent = '';
@@ -3934,39 +3921,31 @@
       return;
     }
     if (!st.enabled) {
-      elements.discordModalStatus.textContent = 'Discord Rich Presence is currently disabled.';
+      elements.discordModalStatus.textContent = 'Discord status is turned off';
       elements.discordModalStatus.style.color = 'var(--text-dim)';
-    } else if (!st.configured) {
-      elements.discordModalStatus.textContent = 'Paste your "Lightning Music" Discord Application ID to connect.';
-      elements.discordModalStatus.style.color = '#fbbf24';
     } else if (st.connected) {
-      elements.discordModalStatus.textContent = 'Connected to Discord Desktop IPC — showing Lightning Music.';
+      elements.discordModalStatus.textContent = 'Connected — Showing Lightning Music';
       elements.discordModalStatus.style.color = '#34d399';
     } else {
-      const reason = st.last_error ? ` (${st.last_error})` : '';
-      elements.discordModalStatus.textContent = `Configured — waiting for Discord desktop client${reason}.`;
+      elements.discordModalStatus.textContent = 'On — waiting for Discord desktop app';
       elements.discordModalStatus.style.color = 'var(--text-secondary)';
     }
   }
 
   function updateDiscordSidebarUI(st) {
-    if (!st || !elements.discordStatusDot || !elements.discordStatusText) return;
-    elements.discordStatusDot.className = 'discord-dot';
-    if (!st.enabled) {
-      elements.discordStatusText.textContent = 'Disabled';
-      elements.discordStatusCard?.setAttribute('title', 'Discord Rich Presence disabled');
-    } else if (!st.configured) {
-      elements.discordStatusDot.classList.add('unconfigured');
-      elements.discordStatusText.textContent = 'Set App ID';
-      elements.discordStatusCard?.setAttribute('title', 'Click Configure to enter your Lightning Music Application ID');
-    } else if (st.connected) {
-      elements.discordStatusDot.classList.add('connected');
-      elements.discordStatusText.textContent = 'Connected';
-      elements.discordStatusCard?.setAttribute('title', 'Discord Rich Presence active: Lightning Music');
-    } else {
-      elements.discordStatusDot.classList.add('waiting');
-      elements.discordStatusText.textContent = 'Discord idle';
-      elements.discordStatusCard?.setAttribute('title', st.last_error || 'Waiting for Discord desktop app');
+    if (!st) return;
+    if (elements.discordStatusDot) {
+      elements.discordStatusDot.className = 'discord-dot';
+      if (!st.enabled) {
+        elements.discordStatusDot.classList.add('off');
+        elements.openSettingsBtn?.setAttribute('title', 'Settings (Discord Status: Off)');
+      } else if (st.connected) {
+        elements.discordStatusDot.classList.add('connected');
+        elements.openSettingsBtn?.setAttribute('title', 'Settings (Discord Status: Connected)');
+      } else {
+        elements.discordStatusDot.classList.add('waiting');
+        elements.openSettingsBtn?.setAttribute('title', st.last_error || 'Settings (Discord Status: Waiting for Discord)');
+      }
     }
     renderDiscordModalStatusText(st);
   }
@@ -4027,66 +4006,39 @@
       .catch(() => {});
   }
 
-  async function openDiscordModal() {
-    if (!elements.discordModal) return;
-    elements.discordModal.style.display = 'flex';
+  async function openSettingsModal() {
+    if (!elements.settingsModal) return;
+    elements.settingsModal.style.display = 'flex';
     const st = await refreshDiscordStatus();
-    if (st) {
-      if (elements.discordEnabledCheckbox) {
-        elements.discordEnabledCheckbox.checked = Boolean(st.enabled);
-      }
-      if (elements.discordClientIdInput) {
-        elements.discordClientIdInput.value = st.client_id || '';
-      }
-    }
-    if (elements.discordClientIdInput && !elements.discordClientIdInput.value) {
-      setTimeout(() => elements.discordClientIdInput.focus(), 50);
-    }
+    if (st) updateDiscordSidebarUI(st);
   }
 
-  function closeDiscordModal() {
-    if (!elements.discordModal) return;
-    elements.discordModal.style.display = 'none';
+  function closeSettingsModal() {
+    if (!elements.settingsModal) return;
+    elements.settingsModal.style.display = 'none';
   }
 
-  async function saveDiscordConfig() {
-    const clientId = (elements.discordClientIdInput?.value || '').trim();
-    const enabled = Boolean(elements.discordEnabledCheckbox ? elements.discordEnabledCheckbox.checked : true);
-
-    if (clientId && !/^\d{15,22}$/.test(clientId)) {
-      if (elements.discordModalStatus) {
-        elements.discordModalStatus.textContent = 'Application ID must be a numeric Discord ID (17-20 digits).';
-        elements.discordModalStatus.style.color = '#f87171';
-      }
-      return;
+  async function toggleDiscordEnabled(enabled) {
+    if (elements.discordSwitchStateText) {
+      elements.discordSwitchStateText.textContent = enabled ? 'ON' : 'OFF';
     }
-
-    if (elements.saveDiscordRpcBtn) {
-      elements.saveDiscordRpcBtn.disabled = true;
-      elements.saveDiscordRpcBtn.textContent = 'Saving...';
-    }
-
     try {
       const res = await fetch('/api/discord_rpc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ client_id: clientId, enabled })
+        body: JSON.stringify({ enabled: Boolean(enabled) })
       });
       const data = await res.json();
       updateDiscordSidebarUI(data);
-      if (state.isPlaying && state.currentTrack) {
+      if (enabled && state.isPlaying && state.currentTrack) {
         setTimeout(() => syncDiscordPresence(true, true), 250);
       }
-      closeDiscordModal();
+      // Re-poll shortly after toggle so sidebar dot catches worker connect/disconnect
+      setTimeout(refreshDiscordStatus, enabled ? 300 : 120);
     } catch (e) {
       if (elements.discordModalStatus) {
-        elements.discordModalStatus.textContent = 'Failed to save Discord settings.';
+        elements.discordModalStatus.textContent = 'Failed to update Discord setting.';
         elements.discordModalStatus.style.color = '#f87171';
-      }
-    } finally {
-      if (elements.saveDiscordRpcBtn) {
-        elements.saveDiscordRpcBtn.disabled = false;
-        elements.saveDiscordRpcBtn.textContent = 'Save & Connect';
       }
     }
   }

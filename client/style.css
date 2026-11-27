@@ -2717,65 +2717,94 @@ input[type="range"]::-moz-range-thumb {
   text-overflow: ellipsis;
 }
 
-/* Music Styles Portal Grid */
+/* Browse by Vibe — Dark Studio 2x2 Album Collage Cards (No Emoji Boxes) */
+.styles-mosaic-row {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 1080px) {
+  .styles-mosaic-row {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 .styles-portal-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(225px, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(215px, 1fr));
+  gap: 16px;
 }
 
 .style-portal-card {
   position: relative;
-  padding: 18px 18px;
-  border-radius: var(--radius-md);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  padding: 12px;
+  border-radius: 14px;
+  background: rgba(16, 17, 34, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.09);
   cursor: pointer;
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  transition: transform 0.22s, box-shadow 0.22s, border-color 0.22s;
+  gap: 10px;
+  transition: transform 0.22s, box-shadow 0.22s, border-color 0.22s, background 0.22s;
 }
 
 .style-portal-card:hover {
   transform: translateY(-4px);
-  border-color: rgba(255, 255, 255, 0.35);
-  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.45);
+  background: rgba(24, 26, 52, 0.92);
+  border-color: rgba(56, 189, 248, 0.45);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.5);
 }
 
-.style-portal-top {
+.vibe-collage-art {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  border-radius: 10px;
+  overflow: hidden;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  gap: 2px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.vibe-collage-art img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.vibe-collage-accent-bar {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+}
+
+.vibe-card-meta {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.style-portal-icon {
-  font-size: 1.55rem;
-}
-
-.style-portal-arrow {
-  font-size: 0.78rem;
-  font-weight: 700;
-  color: rgba(255, 255, 255, 0.75);
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
 }
 
 .style-portal-name {
-  font-size: 1.05rem;
-  font-weight: 800;
+  font-size: 0.94rem;
+  font-weight: 700;
   color: #fff;
-  letter-spacing: -0.02em;
-}
-
-.style-portal-tagline {
-  font-size: 0.78rem;
-  color: rgba(240, 240, 255, 0.8);
-  line-height: 1.35;
+  letter-spacing: -0.015em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .style-portal-artists {
-  font-size: 0.72rem;
-  color: rgba(255, 255, 255, 0.65);
-  margin-top: 4px;
+  font-size: 0.74rem;
+  color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2867,14 +2896,88 @@ input[type="range"]::-moz-range-thumb {
 /* Inline Explorer Search & Filter Bar (inside Artists / Albums tabs) */
 .explore-toolbar {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  flex-direction: column;
+  gap: 10px;
   padding: 12px 16px;
   border-radius: var(--radius-md);
   background: rgba(255, 255, 255, 0.035);
   border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.explore-toolbar-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+}
+
+.explore-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.explore-sort-group {
+  display: inline-flex;
+  align-items: center;
+  background: rgba(8, 8, 18, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: var(--radius-full);
+  padding: 3px;
+  gap: 2px;
+}
+
+.explore-sort-btn {
+  padding: 5px 12px;
+  border-radius: var(--radius-full);
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.18s, color 0.18s;
+}
+
+.explore-sort-btn:hover {
+  color: #fff;
+}
+
+.explore-sort-btn.active {
+  background: linear-gradient(135deg, #0ea5e9, #6366f1);
+  color: #fff;
+  box-shadow: 0 2px 10px rgba(14, 165, 233, 0.3);
+}
+
+.explore-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 13px;
+  border-radius: var(--radius-full);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.12);
+  color: #7dd3fc;
+  font-family: var(--font-sans);
+  font-size: 0.76rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.18s, color 0.18s, transform 0.18s;
+}
+
+.explore-refresh-btn:hover {
+  background: rgba(56, 189, 248, 0.25);
+  color: #fff;
+}
+
+.explore-load-more-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 18px 0 8px;
 }
 
 .explore-filter-input {
@@ -2899,6 +3002,7 @@ input[type="range"]::-moz-range-thumb {
 
 .discography-filter-tabs {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
@@ -2918,6 +3022,17 @@ input[type="range"]::-moz-range-thumb {
   background: rgba(56, 189, 248, 0.22);
   border-color: #38bdf8;
   color: #fff;
+}
+
+.confirm-modal-card {
+  max-width: 410px;
+}
+
+.confirm-modal-msg {
+  font-size: 0.88rem;
+  color: var(--text-muted);
+  line-height: 1.5;
+  margin: 0;
 }
 
 /* Clickable Artist & Album Links on Track Rows and Player Bar */

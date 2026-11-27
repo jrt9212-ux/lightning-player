@@ -130,7 +130,14 @@
     doneSettingsModalBtn: document.getElementById('doneSettingsModalBtn'),
     discordEnabledCheckbox: document.getElementById('discordEnabledCheckbox'),
     discordSwitchStateText: document.getElementById('discordSwitchStateText'),
-    discordModalStatus: document.getElementById('discordModalStatus')
+    discordModalStatus: document.getElementById('discordModalStatus'),
+    // Confirm Modal
+    confirmModal: document.getElementById('confirmModal'),
+    confirmModalTitle: document.getElementById('confirmModalTitle'),
+    confirmModalMsg: document.getElementById('confirmModalMsg'),
+    closeConfirmModalBtn: document.getElementById('closeConfirmModalBtn'),
+    cancelConfirmModalBtn: document.getElementById('cancelConfirmModalBtn'),
+    acceptConfirmModalBtn: document.getElementById('acceptConfirmModalBtn')
   };
 
   // Range Slider Fill Utility (Hardware-Accelerated Dual-Layer DOM Fill)
@@ -157,20 +164,55 @@
     }, 200);
   }
 
-  function saveLibraryToDiskNow() {
-    if (!libraryLoadedFromDisk) return;
+  function saveLibraryToDiskNow(extraFlags = {}) {
+    if (!libraryLoadedFromDisk) return Promise.resolve();
+    if (saveDiskTimeout) {
+      clearTimeout(saveDiskTimeout);
+      saveDiskTimeout = null;
+    }
     const payload = JSON.stringify({
       liked: state.likedSongs,
       playlists: state.playlists,
-      history: state.history
+      history: state.history,
+      ...extraFlags
     });
-    fetch('/api/library', {
+    return fetch('/api/library', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: payload
     }).catch(err => {
       console.warn('Could not sync library to disk:', err);
     });
+  }
+
+  let confirmModalResolver = null;
+  function showConfirmModal({ title = 'Confirm Action', message = 'Are you sure?', confirmText = 'Confirm' } = {}) {
+    return new Promise((resolve) => {
+      if (!elements.confirmModal) {
+        resolve(true);
+        return;
+      }
+      if (confirmModalResolver) {
+        confirmModalResolver(false);
+        confirmModalResolver = null;
+      }
+      if (elements.confirmModalTitle) elements.confirmModalTitle.textContent = title;
+      if (elements.confirmModalMsg) elements.confirmModalMsg.textContent = message;
+      if (elements.acceptConfirmModalBtn) elements.acceptConfirmModalBtn.textContent = confirmText;
+      confirmModalResolver = resolve;
+      elements.confirmModal.style.display = 'flex';
+    });
+  }
+
+  function closeConfirmModal(accepted = false) {
+    if (elements.confirmModal) {
+      elements.confirmModal.style.display = 'none';
+    }
+    if (confirmModalResolver) {
+      const fn = confirmModalResolver;
+      confirmModalResolver = null;
+      fn(Boolean(accepted));
+    }
   }
 
   function updateHistoryBadge() {
@@ -433,9 +475,13 @@
       item.addEventListener('click', (e) => {
         if (e.target.closest('.playlist-delete-icon-btn')) {
           e.stopPropagation();
-          if (confirm(`Delete playlist "${pl.name}"?`)) {
-            deletePlaylist(pl.id);
-          }
+          showConfirmModal({
+            title: 'Delete Playlist',
+            message: `Delete "${pl.name}" from your playlists?`,
+            confirmText: 'Delete'
+          }).then(ok => {
+            if (ok) deletePlaylist(pl.id);
+          });
           return;
         }
         switchTab(pl.id);
@@ -764,7 +810,7 @@
 
   // Interactive Discovery Navigation Stack & Sub-Views (Artists, Albums, Music Styles)
   let exploreNavStack = [];
-  let exploreFilterState = { query: '', genre: 'all' };
+  let exploreFilterState = { query: '', genre: 'all', sort: 'matched', offset: 0, refreshNonce: 0 };
   let exploreSearchDebounce = null;
 
   function renderDiscoverBreadcrumb() {
@@ -1018,13 +1064,34 @@
     });
   }
 
+  function createVibeMosaicCard(st) {
+    const card = document.createElement('div');
+    card.className = 'style-portal-card';
+    const covers = Array.isArray(st.covers) && st.covers.length > 0 ? st.covers : [];
+    const fallbackImg = 'https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?w=300&q=80';
+    const slots = [0, 1, 2, 3].map(i => covers[i % Math.max(1, covers.length)] || fallbackImg);
+    const accentBg = st.accent || '#38bdf8';
+    card.innerHTML = `
+      <div class="vibe-collage-art">
+        ${slots.map(src => `<img src="${escapeHtml(src)}" alt="" loading="lazy">`).join('')}
+        <div class="vibe-collage-accent-bar" style="background:${escapeHtml(accentBg)};"></div>
+      </div>
+      <div class="vibe-card-meta">
+        <div class="style-portal-name">${escapeHtml(st.name)}</div>
+        <div class="style-portal-artists">${escapeHtml((st.artists || []).slice(0, 3).join(' • '))}</div>
+      </div>
+    `;
+    card.addEventListener('click', () => openStyleView(st));
+    return card;
+  }
+
   function openExploreDirectory(dirType, genreFilter = 'all') {
     exploreNavStack = [];
     state.activeCategory = `explore_${dirType}`;
-    exploreFilterState = { query: '', genre: genreFilter };
+    exploreFilterState = { query: '', genre: genreFilter, sort: 'matched', offset: 0, refreshNonce: 0 };
     state.exploreView = {
       type: dirType,
-      label: dirType === 'artists' ? 'Artists Explorer' : (dirType === 'albums' ? 'Albums Explorer' : 'Music Styles')
+      label: dirType === 'artists' ? 'Artists Explorer' : (dirType === 'albums' ? 'Albums Explorer' : 'Browse by Vibe')
     };
     if (state.activeTab !== 'discover') {
       switchTab('discover');
@@ -1270,7 +1337,7 @@
         hero.style.background = `${styleObj.gradient || ''}, linear-gradient(135deg, rgba(20, 20, 44, 0.94), rgba(10, 10, 22, 0.98))`;
         hero.innerHTML = `
           <div class="discover-hero-left">
-            <div class="hero-eyebrow">${styleObj.icon || '🎵'} STYLE STATION</div>
+            <div class="hero-eyebrow">CURATED SOUND STATION</div>
             <h2 class="hero-title">${escapeHtml(styleObj.name)}</h2>
             <p class="hero-subtitle">${escapeHtml(styleObj.tagline)}</p>
             <div class="hero-actions">
@@ -1324,27 +1391,14 @@
     }
 
     if (view.type === 'styles') {
-      elements.viewTitle.textContent = '🎨 Music Styles & Vibes';
-      elements.viewSubtitle.textContent = 'Pick a sonic lane to explore curated artists, albums, and tracks';
+      elements.viewTitle.textContent = 'Browse by Vibe';
+      elements.viewSubtitle.textContent = 'Pick a sound station built around artists and full album releases';
       elements.trackListContainer.innerHTML = '';
       const styles = state.discoverData?.styles || [];
       const grid = document.createElement('div');
       grid.className = 'styles-portal-grid';
       styles.forEach(st => {
-        const card = document.createElement('div');
-        card.className = 'style-portal-card';
-        card.style.background = st.gradient || 'var(--glass-bg)';
-        card.innerHTML = `
-          <div class="style-portal-top">
-            <span class="style-portal-icon">${st.icon || '🎵'}</span>
-            <span class="style-portal-arrow">Explore →</span>
-          </div>
-          <div class="style-portal-name">${escapeHtml(st.name)}</div>
-          <div class="style-portal-tagline">${escapeHtml(st.tagline)}</div>
-          <div class="style-portal-artists">${escapeHtml((st.artists || []).slice(0, 4).join(' • '))}</div>
-        `;
-        card.addEventListener('click', () => openStyleView(st));
-        grid.appendChild(card);
+        grid.appendChild(createVibeMosaicCard(st));
       });
       elements.trackListContainer.appendChild(grid);
       return;
@@ -1355,7 +1409,7 @@
       const isAlb = view.type === 'albums';
       elements.viewTitle.textContent = isAlb ? '💿 Albums Browser' : '🎤 Artists Browser';
       elements.viewSubtitle.textContent = isAlb
-        ? 'Search any album release or filter by music style to open full tracklists'
+        ? 'Fresh releases, charting albums & picks tuned to your rotation'
         : 'Search any artist or browse top performers matched to your style';
 
       elements.trackListContainer.innerHTML = '';
@@ -1363,10 +1417,22 @@
       toolbar.className = 'explore-toolbar';
       const genres = [
         ['all', 'For Your Vibe'], ['rap', 'Hip-Hop'], ['rnb', 'R&B'],
-        ['pop', 'Pop'], ['latin', 'Latin'], ['rock', 'Rock'], ['edm', 'EDM'], ['lofi', 'Lo-Fi']
+        ['pop', 'Pop'], ['latin', 'Latin'], ['edm', 'Dance']
+      ];
+      const sortModes = [
+        ['matched', 'Matched'], ['charts', 'Top Charts'], ['new', 'New Releases']
       ];
       toolbar.innerHTML = `
-        <input type="text" class="explore-filter-input" id="exploreDirInput" value="${escapeHtml(exploreFilterState.query)}" placeholder="${isAlb ? 'Search album or artist name (e.g. DAMN, SOS, Utopia)...' : 'Find any artist (e.g. Frank Ocean, Drake, SZA)...'}">
+        <div class="explore-toolbar-top">
+          <input type="text" class="explore-filter-input" id="exploreDirInput" value="${escapeHtml(exploreFilterState.query)}" placeholder="${isAlb ? 'Search album or artist name (e.g. DAMN, SOS, Utopia)...' : 'Find any artist (e.g. Frank Ocean, Drake, SZA)...'}">
+          ${isAlb ? `
+          <div class="explore-toolbar-actions">
+            <div class="explore-sort-group" id="exploreSortGroup">
+              ${sortModes.map(([sid, sname]) => `<button type="button" class="explore-sort-btn ${exploreFilterState.sort === sid ? 'active' : ''}" data-sort="${sid}">${sname}</button>`).join('')}
+            </div>
+            <button type="button" class="explore-refresh-btn" id="exploreRefreshBtn" title="Load a fresh batch of albums">↻ Refresh</button>
+          </div>` : ''}
+        </div>
         <div class="discography-filter-tabs" id="exploreDirGenres">
           ${genres.map(([gid, gname]) => `<button type="button" class="discog-tab-btn ${exploreFilterState.genre === gid ? 'active' : ''}" data-genre="${gid}">${gname}</button>`).join('')}
         </div>
@@ -1377,24 +1443,53 @@
       resultsHost.className = 'discover-cards-grid';
       elements.trackListContainer.appendChild(resultsHost);
 
-      const loadDirectoryItems = async () => {
-        resultsHost.innerHTML = '<div style="grid-column:1/-1;color:var(--text-muted);padding:24px 0;text-align:center;">Loading catalog...</div>';
+      const loadMoreWrap = document.createElement('div');
+      loadMoreWrap.className = 'explore-load-more-wrap';
+      loadMoreWrap.style.display = 'none';
+      loadMoreWrap.innerHTML = `<button type="button" class="pill-btn secondary" id="exploreLoadMoreBtn">Load More Albums</button>`;
+      elements.trackListContainer.appendChild(loadMoreWrap);
+
+      let loadSeq = 0;
+      const renderedKeys = new Set();
+
+      const loadDirectoryItems = async ({ append = false, forceRefresh = false } = {}) => {
+        const mySeq = ++loadSeq;
+        if (!append) {
+          exploreFilterState.offset = 0;
+          renderedKeys.clear();
+          resultsHost.innerHTML = '<div style="grid-column:1/-1;color:var(--text-muted);padding:24px 0;text-align:center;">Loading fresh catalog...</div>';
+          loadMoreWrap.style.display = 'none';
+        }
         const q = exploreFilterState.query.trim();
         const g = exploreFilterState.genre;
+        const sort = exploreFilterState.sort || 'matched';
+        const offset = exploreFilterState.offset || 0;
+        const url = `/api/explore_catalog?q=${encodeURIComponent(q)}&genre=${encodeURIComponent(g)}&sort=${encodeURIComponent(sort)}&offset=${offset}&limit=18&refresh=${forceRefresh ? '1' : '0'}&source=${encodeURIComponent(reqSrc)}`;
         try {
-          const res = await fetch(`/api/explore_catalog?q=${encodeURIComponent(q)}&genre=${encodeURIComponent(g)}&source=${encodeURIComponent(reqSrc)}`);
+          const res = await fetch(url);
           const data = await res.json();
+          if (mySeq !== loadSeq) return;
           const items = isAlb ? (data.albums || []) : (data.artists || []);
-          resultsHost.innerHTML = '';
-          if (items.length === 0) {
+          if (!append) resultsHost.innerHTML = '';
+          if (items.length === 0 && !append) {
             resultsHost.innerHTML = '<div style="grid-column:1/-1;color:var(--text-dim);padding:32px 0;text-align:center;">No matching releases found. Try another query!</div>';
+            loadMoreWrap.style.display = 'none';
             return;
           }
           items.forEach(item => {
+            const k = isAlb
+              ? `${(item.title || '').toLowerCase()}::${(item.artist || '').toLowerCase()}`
+              : (item.id || item.name || '').toLowerCase();
+            if (renderedKeys.has(k)) return;
+            renderedKeys.add(k);
             resultsHost.appendChild(isAlb ? createAlbumCard(item) : createArtistCard(item));
           });
+          exploreFilterState.offset = offset + items.length;
+          loadMoreWrap.style.display = (isAlb && !q && data.has_more) ? 'flex' : 'none';
         } catch (err) {
-          resultsHost.innerHTML = '<div style="grid-column:1/-1;color:var(--text-dim);padding:32px 0;text-align:center;">Unable to load catalog right now.</div>';
+          if (!append) {
+            resultsHost.innerHTML = '<div style="grid-column:1/-1;color:var(--text-dim);padding:32px 0;text-align:center;">Unable to load catalog right now.</div>';
+          }
         }
       };
 
@@ -1402,17 +1497,37 @@
       inp.addEventListener('input', () => {
         exploreFilterState.query = inp.value;
         if (exploreSearchDebounce) clearTimeout(exploreSearchDebounce);
-        exploreSearchDebounce = setTimeout(loadDirectoryItems, 280);
+        exploreSearchDebounce = setTimeout(() => loadDirectoryItems({ append: false }), 260);
       });
       toolbar.querySelectorAll('.discog-tab-btn').forEach(btn => {
         btn.addEventListener('click', () => {
           exploreFilterState.genre = btn.dataset.genre;
           toolbar.querySelectorAll('.discog-tab-btn').forEach(b => b.classList.toggle('active', b === btn));
-          loadDirectoryItems();
+          loadDirectoryItems({ append: false });
         });
       });
+      if (isAlb) {
+        toolbar.querySelectorAll('.explore-sort-btn').forEach(btn => {
+          btn.addEventListener('click', () => {
+            exploreFilterState.sort = btn.dataset.sort;
+            toolbar.querySelectorAll('.explore-sort-btn').forEach(b => b.classList.toggle('active', b === btn));
+            loadDirectoryItems({ append: false });
+          });
+        });
+        const refreshBtn = toolbar.querySelector('#exploreRefreshBtn');
+        if (refreshBtn) {
+          refreshBtn.addEventListener('click', () => {
+            exploreFilterState.refreshNonce = (exploreFilterState.refreshNonce || 0) + 1;
+            loadDirectoryItems({ append: false, forceRefresh: true });
+          });
+        }
+        const loadMoreBtn = loadMoreWrap.querySelector('#exploreLoadMoreBtn');
+        if (loadMoreBtn) {
+          loadMoreBtn.addEventListener('click', () => loadDirectoryItems({ append: true }));
+        }
+      }
 
-      loadDirectoryItems();
+      loadDirectoryItems({ append: false });
     }
   }
 
@@ -1680,7 +1795,35 @@
         renderTrackList(state.discoverData.for_you.slice(0, 6), false, false, null, forYouBox);
       }
 
-      // 5. Explore Music Styles Portal Grid
+      // 5. Live US Trending Chart Hits (Replaces static filler categories)
+      const trendTracks = (state.discoverData.trending_tracks && state.discoverData.trending_tracks.length > 0)
+        ? state.discoverData.trending_tracks
+        : [];
+      if (trendTracks.length > 0) {
+        const trendHdr = document.createElement('div');
+        trendHdr.className = 'discover-shelf-header';
+        trendHdr.innerHTML = `
+          <div class="discover-shelf-title-wrap">
+            <h2 class="discover-shelf-title"><span class="nav-svg-icon">${DISCOVER_SVGS.hub}</span> Trending US Charts</h2>
+            <span class="discover-shelf-subtitle">Most played releases right now</span>
+          </div>
+          <div class="shelf-nav-controls">
+            <button type="button" class="category-play-btn" id="playTrendingBtn">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21 6 3"></polygon></svg>
+              Play Charts
+            </button>
+          </div>
+        `;
+        elements.trackListContainer.appendChild(trendHdr);
+        trendHdr.querySelector('#playTrendingBtn').addEventListener('click', () => playCategoryBatch(trendTracks, 'Trending US Charts'));
+
+        const trendBox = document.createElement('div');
+        trendBox.className = 'category-track-group';
+        elements.trackListContainer.appendChild(trendBox);
+        renderTrackList(trendTracks.slice(0, 8), false, false, null, trendBox);
+      }
+
+      // 6. Browse by Vibe — Single Clean Row of 2x2 Real Artwork Mosaic Cards
       if (state.discoverData.styles && state.discoverData.styles.length > 0) {
         const stSec = document.createElement('section');
         stSec.className = 'discover-shelf-block';
@@ -1688,73 +1831,20 @@
         stHdr.className = 'discover-shelf-header';
         stHdr.innerHTML = `
           <div class="discover-shelf-title-wrap">
-            <h2 class="discover-shelf-title"><span class="nav-svg-icon">${DISCOVER_SVGS.styles}</span> Explore Music Styles</h2>
-            <span class="discover-shelf-subtitle">Dive into a genre station with top artists, albums & hits</span>
+            <h2 class="discover-shelf-title"><span class="nav-svg-icon">${DISCOVER_SVGS.styles}</span> Browse by Sound</h2>
+            <span class="discover-shelf-subtitle">Curated artists, albums & hits by vibe</span>
           </div>
-          <button type="button" class="shelf-see-all-btn" id="openStylesAllBtn">All Styles →</button>
+          <button type="button" class="shelf-see-all-btn" id="openStylesAllBtn">All Vibes →</button>
         `;
         stHdr.querySelector('#openStylesAllBtn').addEventListener('click', () => openExploreDirectory('styles', 'all'));
-        const stGrid = document.createElement('div');
-        stGrid.className = 'styles-portal-grid';
+        const stRow = document.createElement('div');
+        stRow.className = 'styles-mosaic-row';
         state.discoverData.styles.forEach(st => {
-          const card = document.createElement('div');
-          card.className = 'style-portal-card';
-          card.style.background = st.gradient || 'var(--glass-bg)';
-          card.innerHTML = `
-            <div class="style-portal-top">
-              <span class="style-portal-icon">${st.icon || '🎵'}</span>
-              <span class="style-portal-arrow">Open →</span>
-            </div>
-            <div class="style-portal-name">${escapeHtml(st.name)}</div>
-            <div class="style-portal-tagline">${escapeHtml(st.tagline)}</div>
-            <div class="style-portal-artists">${escapeHtml((st.artists || []).slice(0, 3).join(' • '))}</div>
-          `;
-          card.addEventListener('click', () => openStyleView(st));
-          stGrid.appendChild(card);
+          stRow.appendChild(createVibeMosaicCard(st));
         });
         stSec.appendChild(stHdr);
-        stSec.appendChild(stGrid);
+        stSec.appendChild(stRow);
         elements.trackListContainer.appendChild(stSec);
-      }
-
-      // 6. Compact Genre Chart Previews (Top 6 per category + quick Browse 25 link)
-      if (state.discoverData.categories) {
-        Object.entries(state.discoverData.categories).forEach(([catId, catInfo]) => {
-          const tracks = catInfo.tracks || [];
-          const catHeader = document.createElement('div');
-          catHeader.className = 'category-section-header';
-          const icon = getCategoryIcon(catId);
-          catHeader.innerHTML = `
-            <div class="category-section-title">
-              <span class="cat-icon">${icon}</span>
-              <span>${catInfo.name}</span>
-              <span class="category-section-count">${tracks.length} TRACKS</span>
-            </div>
-            <div class="shelf-nav-controls">
-              <button type="button" class="shelf-see-all-btn browse-cat-btn">View All ${tracks.length} →</button>
-              <button type="button" class="category-play-btn">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21 6 3"></polygon></svg>
-                Play
-              </button>
-            </div>
-          `;
-          elements.trackListContainer.appendChild(catHeader);
-          catHeader.querySelector('.browse-cat-btn').addEventListener('click', () => {
-            state.activeCategory = catId;
-            updateActivePillClass();
-            renderDiscoverContent();
-            const cv = document.querySelector('.content-view');
-            if (cv) cv.scrollTop = 0;
-          });
-          catHeader.querySelector('.category-play-btn').addEventListener('click', () => {
-            playCategoryBatch(tracks, catInfo.name);
-          });
-
-          const catBox = document.createElement('div');
-          catBox.className = 'category-track-group';
-          elements.trackListContainer.appendChild(catBox);
-          renderTrackList(tracks.slice(0, 6), false, false, null, catBox);
-        });
       }
       return;
     }
@@ -2412,6 +2502,7 @@
     const step1 = unplayed.length > 0 ? unplayed : freshPool;
     if (step1.length === 1) return step1[0];
 
+    const simMatchesCur = Boolean(curArtistKey && smartQueueSeedArtist === curArtistKey);
     // Weighted similarity scoring: prioritize related artists, collaborators, & same category while avoiding back-to-back repeats
     const scored = step1.map(t => {
       let score = Math.random() * 25;
@@ -2421,7 +2512,7 @@
       if (curArtistKey && tPri === curArtistKey) {
         score -= 300;
       }
-      if ((tPri && currentSimilarArtists.has(tPri)) || tTokens.some(a => currentSimilarArtists.has(a))) {
+      if (simMatchesCur && ((tPri && currentSimilarArtists.has(tPri)) || tTokens.some(a => currentSimilarArtists.has(a)))) {
         score += 120;
       }
       if (curAllArtists.size > 0 && tTokens.some(a => curAllArtists.has(a) && a !== curArtistKey)) {
@@ -3530,16 +3621,54 @@
     elements.clearQueueBtn.addEventListener('click', clearQueue);
 
     if (elements.clearHistoryBtn) {
-      elements.clearHistoryBtn.addEventListener('click', () => {
+      elements.clearHistoryBtn.addEventListener('click', async () => {
         if (!state.history || state.history.length === 0) return;
-        if (confirm('Clear all recently listened songs?')) {
-          state.history = [];
-          saveHistory();
-          renderTrackList([], false);
-          elements.viewSubtitle.textContent = '0 recently played track(s)';
-          elements.clearHistoryBtn.style.display = 'none';
-          elements.playlistPlayAllBtn.style.display = 'none';
+        const ok = await showConfirmModal({
+          title: 'Clear Listen History',
+          message: 'Remove all recently listened songs and reset your taste recommendations?',
+          confirmText: 'Clear History'
+        });
+        if (!ok) return;
+
+        if (saveDiskTimeout) {
+          clearTimeout(saveDiskTimeout);
+          saveDiskTimeout = null;
         }
+        state.history = [];
+        recentPlayedIds = [];
+        recentPlayedTitleKeys.clear();
+        smartAutoplayQueue = [];
+        smartQueueSeedArtist = '';
+        sessionAnchorTrack = null;
+        sessionAnchorGenre = 'unknown';
+        currentSimilarArtists.clear();
+        currentSeedGenre = 'unknown';
+
+        try {
+          localStorage.setItem(STORAGE_KEYS.HISTORY, '[]');
+        } catch (e) {}
+        updateHistoryBadge();
+        renderTrackList([], false);
+        elements.viewSubtitle.textContent = '0 recently played track(s)';
+        elements.clearHistoryBtn.style.display = 'none';
+        elements.playlistPlayAllBtn.style.display = 'none';
+
+        try {
+          await fetch('/api/clear_history', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}'
+          });
+        } catch (e) {}
+
+        // Refresh Discover data in background so next Discover view uses clean reset state
+        try {
+          const r = await fetch(`/api/discover?source=${encodeURIComponent(state.activeSource)}&refresh=1`);
+          if (r.ok) {
+            state.discoverData = await r.json();
+            renderCategoryPills();
+          }
+        } catch (e) {}
       });
     }
 
@@ -3550,12 +3679,16 @@
 
     // Delete Current Custom Playlist
     if (elements.deletePlaylistBtn) {
-      elements.deletePlaylistBtn.addEventListener('click', () => {
+      elements.deletePlaylistBtn.addEventListener('click', async () => {
         if (state.activeTab && state.activeTab.startsWith('pl_')) {
           const pl = state.playlists.find(p => p.id === state.activeTab);
-          if (pl && confirm(`Delete playlist "${pl.name}"?`)) {
-            deletePlaylist(pl.id);
-          }
+          if (!pl) return;
+          const ok = await showConfirmModal({
+            title: 'Delete Playlist',
+            message: `Delete playlist "${pl.name}"?`,
+            confirmText: 'Delete'
+          });
+          if (ok) deletePlaylist(pl.id);
         }
       });
     }
@@ -3769,6 +3902,22 @@
     if (elements.discordEnabledCheckbox) {
       elements.discordEnabledCheckbox.addEventListener('change', (e) => {
         toggleDiscordEnabled(Boolean(e.target.checked));
+      });
+    }
+
+    // In-App Confirm Modal Controls
+    if (elements.closeConfirmModalBtn) {
+      elements.closeConfirmModalBtn.addEventListener('click', () => closeConfirmModal(false));
+    }
+    if (elements.cancelConfirmModalBtn) {
+      elements.cancelConfirmModalBtn.addEventListener('click', () => closeConfirmModal(false));
+    }
+    if (elements.acceptConfirmModalBtn) {
+      elements.acceptConfirmModalBtn.addEventListener('click', () => closeConfirmModal(true));
+    }
+    if (elements.confirmModal) {
+      elements.confirmModal.addEventListener('click', (e) => {
+        if (e.target === elements.confirmModal) closeConfirmModal(false);
       });
     }
   }
@@ -4142,8 +4291,19 @@
     setTimeout(pollUpdateStatus, 3000);
     setInterval(pollUpdateStatus, 600000);
 
-    // Clear Discord Rich Presence & send shutdown beacon when window is closed
+    // Flush pending saves, clear Discord Rich Presence & send shutdown beacon when window closes
     window.addEventListener('beforeunload', () => {
+      if (saveDiskTimeout && libraryLoadedFromDisk) {
+        clearTimeout(saveDiskTimeout);
+        saveDiskTimeout = null;
+        try {
+          navigator.sendBeacon('/api/library', new Blob([JSON.stringify({
+            liked: state.likedSongs,
+            playlists: state.playlists,
+            history: state.history
+          })], { type: 'application/json' }));
+        } catch (e) {}
+      }
       try {
         navigator.sendBeacon('/api/discord_rpc', new Blob(['{}'], { type: 'application/json' }));
       } catch (e) {}
